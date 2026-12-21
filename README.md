@@ -1,6 +1,6 @@
 # SpicyAPI for SillyTavern
 
-A [SillyTavern](https://github.com/SillyTavern/SillyTavern) extension that makes pictures and short videos with [SpicyAPI](https://spicyapi.ai) models from inside your chats, and connects SillyTavern's chat to SpicyAPI's chat models in one click.
+A [SillyTavern](https://github.com/SillyTavern/SillyTavern) extension that makes pictures and short videos with [SpicyAPI](https://spicyapi.ai) models from inside your chats, and registers **SpicyAPI** as a Custom chat provider in SillyTavern's API Connections.
 
 - `/spicy-img` and `/spicy-video` commands, plus SpicyAPI entries in the wand menu.
 - An **Animate** button on pictures in the chat: turns the picture into a video clip.
@@ -9,12 +9,17 @@ A [SillyTavern](https://github.com/SillyTavern/SillyTavern) extension that makes
 - Results are saved into SillyTavern and attached to the chat, hidden from the AI by default.
 - Optional: use the character's avatar as a reference picture, with models that accept one.
 - Optional, off by default: let the AI show a picture when the story calls for it, through a function tool or a tag in its reply, with a per-chat cooldown and a daily limit.
+- Server-side API key storage through SillyTavern 1.20.0's `providerRequests` and `customProviders` APIs: the extension never reads or saves your raw API key.
 
-Last verified with SillyTavern 1.19.0 on 2026-10-07.
+This extension is built and maintained by the [SpicyAPI](https://spicyapi.ai) team. SpicyAPI is a paid, prepaid-balance API service (you need an account and balance; quotes are free and you pay only for what you run). Report extension issues on [GitHub](https://github.com/spicyapi-ai/sillytavern-spicyapi/issues); for account, billing or API questions, see [docs.spicyapi.ai](https://docs.spicyapi.ai).
+
+Last verified with SillyTavern 1.20.1 on 2026-12-21.
+
+![SpicyAPI settings panel in SillyTavern](docs/settings.png)
 
 ## Install
 
-You need SillyTavern 1.19.0 or later, with `git` installed on the machine that runs SillyTavern, and a SpicyAPI account.
+You need **SillyTavern 1.20.0 or later**, with `git` installed on the machine that runs SillyTavern, and a SpicyAPI account.
 
 1. Open **Extensions** (the stacked cubes icon) and choose **Install extension**.
 2. Paste `https://github.com/spicyapi-ai/sillytavern-spicyapi` and press **Install**.
@@ -26,19 +31,23 @@ To install by hand instead, clone this repository into `data/<your user>/extensi
 
 Open **Extensions > SpicyAPI**.
 
-1. **API key.** Create one at [spicyapi.ai/console/keys](https://spicyapi.ai/console/keys) and paste it. We suggest a separate key for SillyTavern with a daily spending limit.
+1. **API key.** Create one at [spicyapi.ai/console/keys](https://spicyapi.ai/console/keys) — we suggest a separate key for SillyTavern with a daily spending limit. Click **API Key** in the panel to open SillyTavern's built-in key manager and save it for `api.spicyapi.ai`. The key stays on your SillyTavern server and is never written to extension settings.
 2. **Check connection.** Shows your balance when the key works.
 3. **Models.** Pick a model for pictures, for videos from text, and for videos from a picture (Animate). Each list shows the starting price and groups models by content policy (Uncensored, Softened, Filtered), as published in the SpicyAPI catalogue. Leave **Automatic** to use the cheapest Uncensored model. Under each model you can change its main settings (aspect ratio, resolution, length, audio); settings marked `$` change the price, and the full price table is one click away.
 4. **Spending.** See [Prices and spending protection](#prices-and-spending-protection).
 
-### Connection route
+> Upgrading from 0.1.0 or 0.2.0: any API key previously saved in `extension_settings.spicyapi` is removed automatically on startup. Click **API Key** once to save it in SillyTavern's server key manager instead.
 
-By default the extension talks to `https://api.spicyapi.ai` directly from your browser. If your network or browser blocks that, open **Connection** in the panel and choose:
+### Connection and download route
 
-- **Auto**: tries directly and falls back to SillyTavern's CORS proxy for any address that cannot be reached.
-- **Through SillyTavern's CORS proxy**: always uses the proxy.
+All authenticated SpicyAPI calls (models, balance, quotes, task submission and polling) travel through your SillyTavern server via `providerRequests`, which injects the saved key for `api.spicyapi.ai`. Browser CORS settings do not affect API calls.
 
-The proxy is off by default. Turn it on by setting `enableCorsProxy: true` in SillyTavern's `config.yaml` (or start SillyTavern with `--corsProxy`) and restart SillyTavern. The proxy cannot be used together with SillyTavern's basic authentication (`basicAuthMode`), because basic authentication rejects requests that carry an API key; use the direct route in that case.
+Finished pictures and videos are downloaded from their signed links (which carry no API key). By default the browser downloads them directly; if your network or browser blocks a file host, open **Connection** in the panel and choose:
+
+- **Auto**: tries directly and falls back to SillyTavern's CORS proxy for any file host that cannot be reached.
+- **Through SillyTavern's CORS proxy**: always downloads through the proxy.
+
+The CORS proxy is off by default. Turn it on by setting `enableCorsProxy: true` in SillyTavern's `config.yaml` (or start SillyTavern with `--corsProxy`) and restart SillyTavern.
 
 ## Use it
 
@@ -93,7 +102,7 @@ The extension registers a function tool named `spicyapi_generate_image`. The cha
 
 You need:
 
-- a Chat Completion API (API Connections > Chat Completion), with any source that supports tool calling, including **Custom (OpenAI-compatible)** pointed at SpicyAPI;
+- a Chat Completion API (API Connections > Chat Completion), with any source that supports tool calling, including **SpicyAPI** under Custom Providers;
 - **Enable function calling** turned on in **AI Response Configuration** (the SpicyAPI panel shows whether it is on and has a button to turn it on);
 - a chat model that supports tools. Every SpicyAPI chat model does.
 
@@ -128,15 +137,15 @@ Only the first tag of a reply makes a picture. Greetings, messages added by comm
 
 ## Chat with SpicyAPI models
 
-**Connect chat** in the panel does the setup for you: it selects **Chat Completion > Custom (OpenAI-compatible)** in API Connections, sets the endpoint to `https://api.spicyapi.ai/v1`, saves your key as that endpoint's API key and selects the chat model you picked.
+This extension registers **SpicyAPI** through SillyTavern 1.20.0's Custom Providers API, preconfigured for `https://api.spicyapi.ai/v1`. Registering never connects on its own or reads any key.
 
-To do it by hand:
+![SpicyAPI Custom Provider in SillyTavern API Connections](docs/chat-provider.png)
 
-1. Open **API Connections** (the plug icon). Set **API** to **Chat Completion** and **Chat Completion Source** to **Custom (OpenAI-compatible)**.
-2. **Custom Endpoint (Base URL)**: `https://api.spicyapi.ai/v1` (no trailing slash, no `/chat/completions`).
-3. **Custom API Key**: your SpicyAPI key.
-4. **Enter a Model ID**: a chat model id, which ends in `/chat`, for example `deepseek/v4-flash/chat`. The model dropdown lists every SpicyAPI model, including picture and video models, which cannot chat.
-5. Press **Connect**.
+1. Open **API Connections** (the plug icon). Set **API** to **Chat Completion** and pick **SpicyAPI** under **Chat Completion Source > Custom Providers** (or click **Select SpicyAPI for chat** in **Extensions > SpicyAPI**).
+2. Choose a saved key or enter your SpicyAPI key in SillyTavern's API key field. SillyTavern stores it on the server bound to `https://api.spicyapi.ai/v1`.
+3. Press **Connect**, then pick a chat model (ids ending in `/chat`). Before the first connection, chat models loaded by the extension appear as suggestions; after connecting, SillyTavern reads `/v1/models` (which also lists image, video and audio models — pick one ending in `/chat`).
+
+Note: SillyTavern keeps Chat Completion keys and host keys (`providerRequests`) in separate vault slots, so if you use both chat and picture/video generation you save the key once in each place.
 
 Tips:
 
@@ -156,26 +165,27 @@ Tips:
 
 ## Privacy
 
-- **Your API key** is stored in SillyTavern's settings file on the machine that runs SillyTavern (`data/<user>/settings.json`, under `extension_settings.spicyapi`), in plain text. Other SillyTavern extensions can read it. If you use **Connect chat**, the key is also saved in SillyTavern's secrets file as the Custom endpoint key.
-- **What leaves your machine**: the prompt, the model settings and any reference picture (the character avatar, or the picture you animate) go to `api.spicyapi.ai`, through SillyTavern's proxy if you chose that route. When the chat model writes the prompt, the chat context goes to whichever chat API SillyTavern is connected to, as with any other message. With automatic pictures on, the description the chat model wrote is the prompt.
+- **Your API key** stays on the SillyTavern server, inside SillyTavern's secrets file (`data/<user>/secrets.json`), never in extension settings. For pictures and videos, it is saved under the host key for `api.spicyapi.ai` and attached server-side by SillyTavern's `providerRequests` endpoint; the extension never sees or stores the raw key. For chat, SillyTavern stores the key in its Chat Completion key vault bound to `https://api.spicyapi.ai/v1`.
+- **When data leaves your machine**: nothing is sent before you save an API key and run a command, click **Check connection**, or connect chat. When you generate, the prompt, the model settings and any reference picture (the character avatar, or the picture you animate) go through your SillyTavern server to `api.spicyapi.ai`. When your chat model writes a prompt or triggers an automatic picture, the chat context goes to whichever chat API SillyTavern is connected to, as with any other message.
 - **The daily total for automatic pictures** is kept in this browser's local storage; the cooldown is stored in the chat's metadata.
 - **Results** are stored in SillyTavern's own image folder on your machine. SpicyAPI keeps generated files for a limited time; see the privacy policy on [spicyapi.ai](https://spicyapi.ai).
-- The extension sends no analytics and talks to nothing but SpicyAPI and your own SillyTavern server.
+- The extension sends no analytics and talks to nothing but your SillyTavern server and, when downloading signed output files, the result file link returned by SpicyAPI.
 
 ## Troubleshooting
 
-- **"The browser could not reach api.spicyapi.ai (network error or CORS)"**: something between your browser and SpicyAPI blocks the request. Switch the connection route to **Auto** and enable SillyTavern's CORS proxy as described above.
-- **"SillyTavern's CORS proxy is turned off"**: set `enableCorsProxy: true` in `config.yaml` and restart SillyTavern, or switch back to **Direct**.
-- **"The result ... is ready, but it could not be downloaded"**: run `/spicy-task <task id>` to try again. If it keeps failing, use the **Auto** route with the CORS proxy enabled.
+- **"This extension requires SillyTavern 1.20.0 or newer"**: update SillyTavern to 1.20.0+ so the extension can use server-side key storage (`providerRequests`).
+- **"No SpicyAPI key is saved for api.spicyapi.ai"**: click **API Key** in **Extensions > SpicyAPI**, add your key in SillyTavern's key manager and close the dialog.
+- **"The result ... is ready, but it could not be downloaded"**: run `/spicy-task <task id>` to try again. If your browser blocks direct downloads from the file host, open **Connection**, switch **Download route** to **Auto**, and enable `enableCorsProxy: true` in SillyTavern's `config.yaml`.
+- **"SillyTavern's CORS proxy is turned off"**: set `enableCorsProxy: true` in `config.yaml` and restart SillyTavern, or switch **Download route** back to **Direct**.
 - **The prompt could not be written**: no chat model is connected, or it returned an error. Type a prompt instead.
 - **The AI never shows a picture**: check that **Let the AI show pictures** is on and that the panel says the function tool is ready. Without tool calling, turn on the reply tag. The cooldown and the daily limit also stop automatic pictures; the panel shows today's total.
 - **Every chat request fails after turning on the function tool**: the chat API or model rejects tools. Turn the function tool off and use the reply tag.
 
-More about the API: [docs.spicyapi.ai](https://docs.spicyapi.ai).
+More about the API: [docs.spicyapi.ai](https://docs.spicyapi.ai) · SillyTavern guide: [docs.spicyapi.ai/docs/sillytavern](https://docs.spicyapi.ai/docs/sillytavern).
 
 ## Development
 
-The extension is plain JavaScript modules with no build step and no dependencies. The tests cover the API client, the catalogue logic and the rules for automatic pictures (tag parser, cooldown and daily limit), and run under Node 20 or later:
+The extension is plain JavaScript modules with no build step and no dependencies. The tests cover the API client (`providerRequests` and signed download fallback), the Custom provider definition and legacy key cleanup, the catalogue logic, and the rules for automatic pictures (tag parser, cooldown and daily limit), and run under Node 20 or later:
 
 ```
 npm test

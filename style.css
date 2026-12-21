@@ -19,6 +19,14 @@
     opacity: 0.9;
 }
 
+.spicyapi-settings .spicyapi-notice {
+    padding: 6px 8px;
+    border-left: 2px solid var(--SmartThemeQuoteColor, var(--SmartThemeBorderColor));
+    background: var(--SmartThemeBlurTintColor);
+    font-size: 0.9em;
+    line-height: 1.35;
+}
+
 .spicyapi-settings .menu_button {
     white-space: nowrap;
 }

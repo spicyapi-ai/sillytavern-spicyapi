@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+Server-side API key storage and native Custom chat provider for SillyTavern 1.20.0+.
+
+- Moved all authenticated SpicyAPI requests (`models`, `balance`, `quote`, `createTask`, `recordInfo`) onto SillyTavern 1.20.0's `providerRequests` API so the API key stays on the SillyTavern server (`api_key_host_api.spicyapi.ai`) and is never read or stored in extension settings.
+- Replaced the plaintext key field with SillyTavern's built-in `createKeyButton` key manager button, with automatic balance and catalogue refresh when the key is added, rotated or deleted.
+- Removed any legacy `apiKey`, `chatSecretId` and `chatModel` fields left in `extension_settings.spicyapi` by older versions on startup, with an upgrade notice.
+- Registered **SpicyAPI** as a named Chat Completion provider via SillyTavern 1.20.0's `customProviders` API and manifest lifecycle hooks (`activate`, `enable`, `disable`, `delete`, `clean`), replacing the old `Connect chat` raw-key helper.
+- Raised `minimum_client_version` to `1.20.0`.
+- Added unit tests for `providerRequests`, `customProviders` definition building and legacy settings scrubbing.
+
 ## 0.2.0 (unreleased)
 
 The AI can show a picture when the story calls for it. Off by default.

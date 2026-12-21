@@ -17,11 +17,19 @@ import {
     TERMINAL_STATES,
     TRANSPORTS,
     formatUsd,
+    hostOf,
     newIdempotencyKey,
-    normalizeBaseUrl,
     outputAssets,
     usdToNumber,
 } from './src/client.js';
+import {
+    PROVIDER_ID,
+    buildCustomProviderDefinition,
+    isCustomProvidersSupported,
+    isProviderRequestsSupported,
+    scrubLegacySettings,
+    validBaseUrl,
+} from './src/provider.js';
 import {
     KINDS,
     acceptsReference,
@@ -57,20 +65,17 @@ const CREATE_WAIT_SECONDS = 20;
 const PRICE_CHECK_PROMPT = 'price check';
 
 const DEFAULT_SETTINGS = Object.freeze({
-    apiKey: '',
     baseUrl: DEFAULT_BASE_URL,
     transport: TRANSPORTS.AUTO,
     imageModel: '',
     t2vModel: '',
     i2vModel: '',
-    chatModel: '',
     modelOptions: {},
     useAvatar: false,
     reviewPrompts: true,
     visibleToAi: false,
     confirmAbove: 0.1,
     maxPerRun: 1,
-    chatSecretId: '',
     // The AI shows pictures on its own (off by default).
     autoPictures: false,
     autoTool: true,
@@ -101,7 +106,7 @@ const WRITE_INSTRUCTIONS = {
 };
 
 const KIND_NOUN = { image: 'picture', t2v: 'video', i2v: 'video' };
-const SETTING_KEY_BY_KIND = { image: 'imageModel', t2v: 't2vModel', i2v: 'i2vModel', chat: 'chatModel' };
+const SETTING_KEY_BY_KIND = { image: 'imageModel', t2v: 't2vModel', i2v: 'i2vModel' };
 
 /** Catalogue cache for this page load. */
 const catalog = {
@@ -133,21 +138,53 @@ function ctx() {
     return SillyTavern.getContext();
 }
 
+let legacyKeyRemoved = false;
+let legacySettingsScrubbed = false;
+
 function settings() {
     const store = ctx().extensionSettings;
     if (!store[MODULE] || typeof store[MODULE] !== 'object') {
         store[MODULE] = structuredClone(DEFAULT_SETTINGS);
     }
     const current = store[MODULE];
+    const scrubbed = scrubLegacySettings(current);
+    if (scrubbed.hadApiKey) legacyKeyRemoved = true;
+    if (scrubbed.changed) legacySettingsScrubbed = true;
     for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
         if (!(key in current)) current[key] = structuredClone(value);
     }
     if (!current.modelOptions || typeof current.modelOptions !== 'object') current.modelOptions = {};
+    if (scrubbed.changed) save();
     return current;
 }
 
 function save() {
     ctx().saveSettingsDebounced();
+}
+
+function providerRequestsApi() {
+    const context = ctx();
+    return isProviderRequestsSupported(context) ? context.providerRequests : null;
+}
+
+function currentKeyName() {
+    const api = providerRequestsApi();
+    if (!api?.getKeyName) return '';
+    try {
+        return api.getKeyName(settings().baseUrl);
+    } catch {
+        return '';
+    }
+}
+
+function hasApiKey() {
+    const api = providerRequestsApi();
+    if (!api) return false;
+    try {
+        return Boolean(api.hasKey(settings().baseUrl));
+    } catch {
+        return false;
+    }
 }
 
 function escapeHtml(value) {
@@ -162,20 +199,23 @@ function escapeHtml(value) {
 let cachedClient = null;
 
 /**
- * The API client for the current settings. One instance is kept per key, address and route, so
- * that once Auto has fallen back to the proxy it stays there for the rest of the page session.
+ * The API client for the current settings. One instance is kept per address and download route, so
+ * that once Auto has fallen back to the proxy for a file host it stays there for the rest of the
+ * page session.
  */
 function client() {
     const s = settings();
-    const signature = JSON.stringify([s.apiKey, s.baseUrl, s.transport]);
+    const signature = JSON.stringify([s.baseUrl, s.transport]);
     if (!cachedClient || cachedClient.signature !== signature) {
         cachedClient = new SpicyClient({
-            apiKey: s.apiKey,
+            providerRequests: providerRequestsApi(),
             baseUrl: s.baseUrl,
             transport: s.transport,
             stHeaders: () => ctx().getRequestHeaders(),
         });
         cachedClient.signature = signature;
+    } else {
+        cachedClient.providerRequests = providerRequestsApi();
     }
     return cachedClient;
 }
@@ -261,6 +301,7 @@ async function loadCatalog({ force = false } = {}) {
             catalog.items = [...images, ...videos, ...texts];
             catalog.loaded = true;
             catalog.error = '';
+            updateChatProvider();
             return catalog.items;
         } catch (error) {
             catalog.error = describeError(error);
@@ -929,8 +970,8 @@ function chatAutoState() {
 async function runAutoPicture({ prompt, source }) {
     const s = settings();
     if (!autoEnabled(source)) return { shown: false, reason: 'automatic pictures are turned off' };
-    if (!s.apiKey) {
-        toastr.warning('The AI asked for a picture, but there is no SpicyAPI key in Extensions > SpicyAPI.', 'SpicyAPI');
+    if (!hasApiKey()) {
+        toastr.warning('The AI asked for a picture, but there is no SpicyAPI key saved in Extensions > SpicyAPI.', 'SpicyAPI');
         return { shown: false, reason: 'the picture service is not set up' };
     }
     const context = ctx();
@@ -1029,7 +1070,7 @@ function registerPictureTool() {
         },
         action: toolAction,
         formatMessage: () => 'The AI asked SpicyAPI for a picture.',
-        shouldRegister: () => autoEnabled('tool') && Boolean(settings().apiKey),
+        shouldRegister: () => autoEnabled('tool') && hasApiKey(),
     });
 }
 
@@ -1049,7 +1090,7 @@ function toolCallingState() {
 /** Puts the tag instruction into the prompt of normal generations when the user wants it. */
 function onGenerationStarted(type) {
     const s = settings();
-    const wanted = s.autoPictures && s.autoTag && s.autoTagInject && Boolean(s.apiKey) && type !== 'quiet' && type !== 'impersonate';
+    const wanted = s.autoPictures && s.autoTag && s.autoTagInject && hasApiKey() && type !== 'quiet' && type !== 'impersonate';
     ctx().setExtensionPrompt?.(INSTRUCTION_KEY, wanted ? tagInstruction(s.autoTagName) : '', PROMPT_IN_CHAT, INSTRUCTION_DEPTH, false, PROMPT_ROLE_SYSTEM);
 }
 
@@ -1092,36 +1133,72 @@ function onMessageRendered(messageId) {
 
 // -- Settings panel ----------------------------------------------------------
 
+function renderKeyButton() {
+    const slot = $('#spicyapi_key_slot');
+    if (!slot.length) return;
+    slot.empty();
+    const s = settings();
+    $('#spicyapi_key_host').text(hostOf(s.baseUrl));
+    const api = providerRequestsApi();
+    if (!api) {
+        $('#spicyapi_unsupported_notice').show();
+        return;
+    }
+    $('#spicyapi_unsupported_notice').hide();
+    slot.append(api.createKeyButton(s.baseUrl, { label: 'API Key' }));
+}
+
+function onSecretChanged(secretKey) {
+    if (!secretKey || secretKey !== currentKeyName()) return;
+    catalog.loaded = false;
+    if (hasApiKey()) {
+        $('#spicyapi_migration_notice').hide();
+        refreshCatalogUi({ force: true });
+        refreshBalance();
+    } else {
+        catalog.items = [];
+        updateChatProvider();
+        for (const kind of ['image', 't2v', 'i2v']) {
+            fillModelSelect(kind);
+            renderModelDetails(kind);
+        }
+        $('#spicyapi_balance').text('No API key saved.');
+        $('#spicyapi_models_status').text('Click API Key to save a key for this host and load the models.');
+    }
+}
+
 async function renderSettings() {
     const response = await fetch(new URL('./settings.html', import.meta.url));
     const html = await response.text();
     $('#extensions_settings2').append(html);
     const s = settings();
 
-    $('#spicyapi_key').val(s.apiKey).on('input', function () {
-        settings().apiKey = String($(this).val() || '').trim();
-        save();
-        catalog.loaded = false;
-    }).on('change', () => {
-        refreshCatalogUi();
-        refreshBalance();
-    });
-    $('#spicyapi_key_toggle').on('click', function () {
-        const input = $('#spicyapi_key');
-        const hidden = input.attr('type') === 'password';
-        input.attr('type', hidden ? 'text' : 'password');
-        $(this).toggleClass('fa-eye', !hidden).toggleClass('fa-eye-slash', hidden);
-    });
+    renderKeyButton();
+    if (legacyKeyRemoved && !hasApiKey()) {
+        $('#spicyapi_migration_notice').show();
+    }
+
     $('#spicyapi_transport').val(s.transport).on('change', function () {
         settings().transport = String($(this).val());
         save();
     });
     $('#spicyapi_base_url').val(s.baseUrl === DEFAULT_BASE_URL ? '' : s.baseUrl).on('change', function () {
-        const value = String($(this).val() || '').trim();
-        settings().baseUrl = value ? normalizeBaseUrl(value) : DEFAULT_BASE_URL;
+        const raw = String($(this).val() || '').trim();
+        const next = raw ? validBaseUrl(raw) : DEFAULT_BASE_URL;
+        if (!next) {
+            toastr.warning('Enter a valid http:// or https:// address without a username, password or query string.', 'SpicyAPI');
+            $(this).val(settings().baseUrl === DEFAULT_BASE_URL ? '' : settings().baseUrl);
+            return;
+        }
+        settings().baseUrl = next;
+        $(this).val(next === DEFAULT_BASE_URL ? '' : next);
         save();
         catalog.loaded = false;
-        refreshCatalogUi();
+        catalog.items = [];
+        renderKeyButton();
+        updateChatProvider();
+        refreshCatalogUi({ force: true });
+        refreshBalance();
     });
     $('#spicyapi_check').on('click', () => refreshBalance({ announce: true }));
     $('#spicyapi_refresh_models').on('click', () => refreshCatalogUi({ force: true }));
@@ -1149,22 +1226,26 @@ async function renderSettings() {
         save();
     });
 
-    for (const kind of ['image', 't2v', 'i2v', 'chat']) {
+    for (const kind of ['image', 't2v', 'i2v']) {
         $(`#spicyapi_model_${kind}`).on('change', function () {
             settings()[SETTING_KEY_BY_KIND[kind]] = String($(this).val() || '');
             save();
             renderModelDetails(kind);
         });
     }
-    $('#spicyapi_connect_chat').on('click', connectChat);
+    $('#spicyapi_select_chat').on('click', selectChatProvider);
 
     bindAutoSettings();
     renderSessionSpend();
-    if (s.apiKey) {
+    if (!providerRequestsApi()) {
+        $('#spicyapi_balance').text('SillyTavern 1.20.0+ required.');
+        $('#spicyapi_models_status').text('Update SillyTavern to 1.20.0 or newer to use server-side key storage.');
+    } else if (hasApiKey()) {
         refreshCatalogUi();
         refreshBalance();
     } else {
-        $('#spicyapi_models_status').text('Paste an API key to load the models.');
+        $('#spicyapi_balance').text('No API key saved.');
+        $('#spicyapi_models_status').text('Click API Key to save a key for this host and load the models.');
     }
 }
 
@@ -1261,16 +1342,12 @@ function fillModelSelect(kind) {
     if (!select.length) return;
     const saved = settings()[SETTING_KEY_BY_KIND[kind]];
     select.empty();
-    if (kind === 'chat') {
-        select.append($('<option>').val('').text('Keep the model chosen in SillyTavern'));
-    } else {
-        const automatic = automaticModel(catalog.items, kind);
-        select.append($('<option>').val('').text(automatic ? `Automatic: ${modelLabel(automatic)}` : 'Automatic'));
-    }
+    const automatic = automaticModel(catalog.items, kind);
+    select.append($('<option>').val('').text(automatic ? `Automatic: ${modelLabel(automatic)}` : 'Automatic'));
     for (const group of groupedModels(catalog.items, kind)) {
         const optgroup = $('<optgroup>').attr('label', group.label);
         for (const model of group.models) {
-            optgroup.append($('<option>').val(model.model).text(kind === 'chat' ? (model.displayName || model.model) : modelLabel(model)));
+            optgroup.append($('<option>').val(model.model).text(modelLabel(model)));
         }
         select.append(optgroup);
     }
@@ -1351,14 +1428,18 @@ function renderModelDetails(kind) {
 
 async function refreshCatalogUi({ force = false } = {}) {
     const status = $('#spicyapi_models_status');
-    if (!settings().apiKey) {
-        status.text('Paste an API key to load the models.');
+    if (!providerRequestsApi()) {
+        status.text('Update SillyTavern to 1.20.0 or newer to load the models.');
+        return;
+    }
+    if (!hasApiKey()) {
+        status.text('Click API Key to save a key for this host and load the models.');
         return;
     }
     status.text('Loading models...');
     try {
         await loadCatalog({ force });
-        for (const kind of ['image', 't2v', 'i2v', 'chat']) {
+        for (const kind of ['image', 't2v', 'i2v']) {
             fillModelSelect(kind);
             renderModelDetails(kind);
         }
@@ -1371,8 +1452,14 @@ async function refreshCatalogUi({ force = false } = {}) {
 
 async function refreshBalance({ announce = false } = {}) {
     const target = $('#spicyapi_balance');
-    if (!settings().apiKey) {
-        target.text('No API key.');
+    if (!providerRequestsApi()) {
+        target.text('SillyTavern 1.20.0+ required.');
+        if (announce) showError(new Error('Update SillyTavern to 1.20.0 or newer so your API key stays on the server.'));
+        return;
+    }
+    if (!hasApiKey()) {
+        target.text('No API key saved.');
+        if (announce) toastr.warning('Click API Key first to save a key in SillyTavern\'s key manager.', 'SpicyAPI');
         return;
     }
     target.text('Checking...');
@@ -1382,8 +1469,7 @@ async function refreshBalance({ announce = false } = {}) {
         const held = usdToNumber(balance.held);
         target.text(`Balance ${formatBalance(balance.available)}${held ? `, ${formatBalance(balance.held)} held` : ''}`);
         if (announce) {
-            const route = api.lastRoute === 'proxy' ? 'through SillyTavern\'s proxy' : 'directly from the browser';
-            toastr.success(`Connected ${route}. Balance ${formatBalance(balance.available)}.`, 'SpicyAPI');
+            toastr.success(`Connected through SillyTavern's server. Balance ${formatBalance(balance.available)}.`, 'SpicyAPI');
             if (!catalog.loaded) refreshCatalogUi();
         }
     } catch (error) {
@@ -1404,40 +1490,46 @@ function renderSessionSpend() {
         : 'Nothing spent in this session yet.');
 }
 
-// -- Chat connection -----------------------------------------------------------
+// -- Chat provider (SillyTavern 1.20.0 Custom Providers API) ------------------
 
-async function writeCustomKey(key) {
-    const s = settings();
-    // Replace the key this extension stored last time instead of piling up copies.
-    let secrets = null;
+/** @type {{id: string, update: Function, unregister: Function}|null} */
+let providerRegistration = null;
+
+function updateChatProvider() {
+    if (!providerRegistration) return;
     try {
-        secrets = await import('/scripts/secrets.js');
-    } catch {
-        secrets = null;
+        providerRegistration.update(buildCustomProviderDefinition({
+            baseUrl: settings().baseUrl,
+            models: catalog.items,
+        }));
+    } catch (error) {
+        console.error(LOG_PREFIX, 'Could not update the SpicyAPI chat provider:', error);
     }
-    const secretKey = secrets?.SECRET_KEYS?.CUSTOM || 'api_key_custom';
-    if (s.chatSecretId) {
-        try {
-            if (secrets?.deleteSecret) await secrets.deleteSecret(secretKey, s.chatSecretId);
-            else await fetch('/api/secrets/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ key: secretKey, id: s.chatSecretId }) });
-        } catch {
-            // It may already be gone; a new one is written below either way.
-        }
+}
+
+/** Runs on "activate" and "enable" (manifest hooks). Safe to call more than once. */
+export function onActivate() {
+    if (providerRegistration) return;
+    const context = ctx();
+    if (!isCustomProvidersSupported(context)) {
+        console.warn(LOG_PREFIX, 'This SillyTavern version does not support Custom providers (API version 1).');
+        return;
     }
-    let id = null;
-    if (secrets?.writeSecret) {
-        id = await secrets.writeSecret(secretKey, key, 'SpicyAPI');
-    } else {
-        const response = await fetch('/api/secrets/write', {
-            method: 'POST',
-            headers: ctx().getRequestHeaders(),
-            body: JSON.stringify({ key: secretKey, value: key, label: 'SpicyAPI' }),
-        });
-        id = response.ok ? (await response.json()).id : null;
+    try {
+        providerRegistration = context.customProviders.register(
+            PROVIDER_ID,
+            buildCustomProviderDefinition({ baseUrl: settings().baseUrl, models: catalog.items }),
+        );
+    } catch (error) {
+        console.error(LOG_PREFIX, 'Could not register the SpicyAPI chat provider:', error);
     }
-    if (!id) throw new Error('SillyTavern did not accept the key. See the manual steps in the README.');
-    s.chatSecretId = id;
-    save();
+}
+
+/** Runs on "disable", "delete" and "clean" (manifest hooks). Saved connections keep working. */
+export function onDisable() {
+    if (!providerRegistration) return;
+    providerRegistration.unregister();
+    providerRegistration = null;
 }
 
 async function runSlash(command) {
@@ -1447,28 +1539,22 @@ async function runSlash(command) {
     return result?.pipe;
 }
 
-async function connectChat() {
-    const s = settings();
-    if (!s.apiKey) {
-        toastr.warning('Paste an API key first.', 'SpicyAPI');
+async function selectChatProvider() {
+    const context = ctx();
+    if (!isCustomProvidersSupported(context) || !providerRegistration) {
+        toastr.warning('SpicyAPI chat provider registration requires SillyTavern 1.20.0 or newer.', 'SpicyAPI');
         return;
     }
-    const url = `${normalizeBaseUrl(s.baseUrl)}/v1`;
     try {
-        await writeCustomKey(s.apiKey);
-        await runSlash(`/api-url api=custom connect=false quiet=true ${url}`);
-        await runSlash('/api quiet=true custom');
-        if (s.chatModel) await runSlash(`/model quiet=true ${s.chatModel}`);
-        $('#api_button_openai').trigger('click');
-        const deadline = Date.now() + 15000;
-        while (Date.now() < deadline && ctx().onlineStatus === 'no_connection') {
-            await new Promise(resolve => setTimeout(resolve, 250));
+        if (context.mainApi !== 'openai' || context.chatCompletionSettings?.chat_completion_source !== 'custom') {
+            await runSlash('/api quiet=true custom');
         }
-        if (ctx().onlineStatus === 'no_connection') {
-            toastr.warning('The settings are in place, but SillyTavern has not connected yet. Open API Connections and press Connect.', 'SpicyAPI', { timeOut: 15000 });
-        } else {
-            toastr.success(`Chat now uses SpicyAPI${s.chatModel ? ` (${s.chatModel})` : ''}.`, 'SpicyAPI');
-        }
+        await context.customProviders.select(providerRegistration.id);
+        toastr.info(
+            'Selected SpicyAPI in API Connections. Open API Connections (the plug icon), pick or enter your API key, and press Connect.',
+            'SpicyAPI',
+            { timeOut: 12000 },
+        );
     } catch (error) {
         showError(error);
     }
@@ -1733,7 +1819,11 @@ function registerCommands() {
 
 // -- Start-up ---------------------------------------------------------------------
 
+let initialized = false;
+
 async function init() {
+    if (initialized) return;
+    initialized = true;
     settings();
     try {
         await renderSettings();
@@ -1750,7 +1840,10 @@ async function init() {
     context.eventSource.on(types.GENERATION_STARTED, onGenerationStarted);
     context.eventSource.on(types.MESSAGE_RECEIVED, onMessageReceived);
     context.eventSource.on(types.CHARACTER_MESSAGE_RENDERED, onMessageRendered);
-    for (const type of [types.MAIN_API_CHANGED, types.CHATCOMPLETION_SOURCE_CHANGED, types.CHATCOMPLETION_MODEL_CHANGED, types.SETTINGS_UPDATED, types.ONLINE_STATUS_CHANGED]) {
+    for (const type of [types.SECRET_WRITTEN, types.SECRET_DELETED, types.SECRET_ROTATED]) {
+        if (type) context.eventSource.on(type, onSecretChanged);
+    }
+    for (const type of [types.MAIN_API_CHANGED, types.CHATCOMPLETION_SOURCE_CHANGED, types.CHATCOMPLETION_MODEL_CHANGED, types.CUSTOM_CONNECTION_CHANGED, types.SETTINGS_UPDATED, types.ONLINE_STATUS_CHANGED]) {
         if (type) context.eventSource.on(type, () => setTimeout(renderToolStatus, 0));
     }
     $(document).on('input change', '#openai_function_calling, #custom_prompt_post_processing', () => setTimeout(renderToolStatus, 0));
@@ -1759,7 +1852,15 @@ async function init() {
     context.eventSource.on(context.eventTypes.APP_READY, () => {
         addWandMenu();
         injectAnimateButtons();
+        if (legacySettingsScrubbed) save();
     });
+    if (legacyKeyRemoved && !hasApiKey()) {
+        toastr.info(
+            'SpicyAPI now keeps your API key in SillyTavern\'s server key manager. Your old key was removed from extension settings; click API Key in Extensions > SpicyAPI to save it there.',
+            'SpicyAPI',
+            { timeOut: 15000 },
+        );
+    }
 }
 
 jQuery(async () => {

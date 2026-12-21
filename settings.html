@@ -6,23 +6,31 @@
         </div>
         <div class="inline-drawer-content">
             <div class="spicyapi-section">
-                <label for="spicyapi_key">API key</label>
-                <div class="flex-container alignItemsCenter">
-                    <input id="spicyapi_key" class="text_pole flex1" type="password" autocomplete="off" spellcheck="false" placeholder="sk-spicy-..." />
-                    <div id="spicyapi_key_toggle" class="menu_button menu_button_icon fa-solid fa-eye" title="Show or hide the key"></div>
+                <label>API key</label>
+                <div id="spicyapi_unsupported_notice" class="spicyapi-notice" style="display: none;">
+                    This extension requires SillyTavern 1.20.0 or newer so your API key stays on the SillyTavern server instead of in extension settings.
                 </div>
+                <div id="spicyapi_migration_notice" class="spicyapi-notice" style="display: none;">
+                    SpicyAPI now stores your key in SillyTavern's server key manager instead of extension settings.
+                    The old key saved in settings has been removed; click <b>API Key</b> below to save it in the key manager.
+                </div>
+                <div class="flex-container alignItemsCenter spicyapi-row">
+                    <div id="spicyapi_key_slot"></div>
+                    <div id="spicyapi_check" class="menu_button">Check connection</div>
+                </div>
+                <span id="spicyapi_balance" class="spicyapi-balance">Balance: not checked</span>
                 <small class="spicyapi-note">
-                    Saved in this SillyTavern's settings file on this machine, in plain text, where other extensions can read it.
+                    Stored on the SillyTavern server in its key manager for <code id="spicyapi_key_host">api.spicyapi.ai</code>, never in extension settings.
                     Use a separate key with a daily spending limit:
                     <a href="https://spicyapi.ai/console/keys" target="_blank" rel="noopener">spicyapi.ai/console/keys</a>.
                 </small>
-                <div class="flex-container alignItemsCenter spicyapi-row">
-                    <div id="spicyapi_check" class="menu_button">Check connection</div>
-                    <span id="spicyapi_balance" class="spicyapi-balance">Balance: not checked</span>
-                </div>
                 <details class="spicyapi-advanced">
                     <summary>Connection</summary>
-                    <label for="spicyapi_transport">Route</label>
+                    <small class="spicyapi-note">
+                        API requests always go through SillyTavern's server, which attaches your saved key.
+                        The route below only affects downloading finished pictures and videos from their signed links.
+                    </small>
+                    <label for="spicyapi_transport">Download route</label>
                     <select id="spicyapi_transport" class="text_pole">
                         <option value="auto">Auto: direct, falling back to SillyTavern's proxy</option>
                         <option value="direct">Direct from the browser</option>
@@ -169,14 +177,16 @@
 
             <div class="spicyapi-section">
                 <b>Chat with SpicyAPI models</b>
-                <label for="spicyapi_model_chat">Chat model</label>
-                <select id="spicyapi_model_chat" class="text_pole"></select>
+                <small class="spicyapi-note">
+                    This extension adds <b>SpicyAPI</b> under <b>API Connections &gt; Chat Completion &gt; Chat Completion Source</b> (Custom Providers),
+                    preconfigured for <code>https://api.spicyapi.ai/v1</code>. Pick <b>SpicyAPI</b> there, choose or enter your API key in SillyTavern's key picker,
+                    pick a model ending in <code>/chat</code>, and click <b>Connect</b>.
+                </small>
                 <div class="flex-container spicyapi-row">
-                    <div id="spicyapi_connect_chat" class="menu_button">Connect chat</div>
+                    <div id="spicyapi_select_chat" class="menu_button">Select SpicyAPI for chat</div>
                 </div>
                 <small class="spicyapi-note">
-                    Switches API Connections to Chat Completion &gt; Custom (OpenAI-compatible) at <code>https://api.spicyapi.ai/v1</code>,
-                    saves this key as its API key and selects the chat model.
+                    Selects SpicyAPI in API Connections without connecting or changing your saved keys.
                 </small>
             </div>
         </div>

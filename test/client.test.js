@@ -6,6 +6,7 @@ import {
     SpicyClient,
     SpicyTaskError,
     formatUsd,
+    hostOf,
     normalizeBaseUrl,
     proxyUrl,
     usdToNumber,
@@ -19,7 +20,24 @@ function envelope(data, code = 200, msg = 'success') {
     return { code, msg, data, request_id: 'req_test' };
 }
 
-/** A fetch stand-in that records calls and answers from a queue of handlers. */
+/** A SillyTavern `providerRequests` stand-in that records calls and answers from a queue. */
+function fakeProviderRequests(handlers, { hasKey = true, apiVersion = 1 } = {}) {
+    const queue = Array.isArray(handlers) ? handlers.slice() : [handlers];
+    const calls = [];
+    const api = {
+        apiVersion,
+        hasKey: typeof hasKey === 'function' ? hasKey : () => hasKey,
+        async send(request) {
+            calls.push(request);
+            const handler = queue.length > 1 ? queue.shift() : queue[0];
+            return handler(request);
+        },
+        calls,
+    };
+    return api;
+}
+
+/** A fetch stand-in (for signed output downloads) that records calls and answers from a queue. */
 function fakeFetch(...handlers) {
     const calls = [];
     const impl = async (url, init = {}) => {
@@ -32,9 +50,9 @@ function fakeFetch(...handlers) {
 }
 
 test('proxyUrl encodes the whole target so the query string survives', () => {
-    const url = proxyUrl('http://127.0.0.1:8000/', 'https://api.spicyapi.ai/api/v1/jobs/recordInfo?taskId=job_1');
-    assert.equal(url, 'http://127.0.0.1:8000/proxy/https%3A%2F%2Fapi.spicyapi.ai%2Fapi%2Fv1%2Fjobs%2FrecordInfo%3FtaskId%3Djob_1');
-    assert.equal(decodeURIComponent(url.split('/proxy/')[1]), 'https://api.spicyapi.ai/api/v1/jobs/recordInfo?taskId=job_1');
+    const url = proxyUrl('http://127.0.0.1:8000/', 'https://files.example/x.png?sig=1&exp=2');
+    assert.equal(url, 'http://127.0.0.1:8000/proxy/https%3A%2F%2Ffiles.example%2Fx.png%3Fsig%3D1%26exp%3D2');
+    assert.equal(decodeURIComponent(url.split('/proxy/')[1]), 'https://files.example/x.png?sig=1&exp=2');
 });
 
 test('normalizeBaseUrl strips trailing slashes and API suffixes', () => {
@@ -42,6 +60,7 @@ test('normalizeBaseUrl strips trailing slashes and API suffixes', () => {
     assert.equal(normalizeBaseUrl('https://api.spicyapi.ai/'), 'https://api.spicyapi.ai');
     assert.equal(normalizeBaseUrl('https://api.spicyapi.ai/v1'), 'https://api.spicyapi.ai');
     assert.equal(normalizeBaseUrl('https://api.spicyapi.ai/api/v1/'), 'https://api.spicyapi.ai');
+    assert.equal(hostOf('https://API.SpicyAPI.ai:8443/v1'), 'api.spicyapi.ai:8443');
 });
 
 test('formatUsd keeps every significant digit and at least cents', () => {
@@ -54,19 +73,25 @@ test('formatUsd keeps every significant digit and at least cents', () => {
     assert.equal(usdToNumber('n/a'), null);
 });
 
-test('request returns data and sends the key only to the API', async () => {
-    const fetch = fakeFetch(() => jsonResponse(envelope({ available: '1.50', held: '0', total: '1.50' })));
-    const client = new SpicyClient({ apiKey: 'sk-spicy-test', transport: 'direct', fetch });
+test('request uses providerRequests with bearer auth and never sets credential headers', async () => {
+    const providerRequests = fakeProviderRequests(() => jsonResponse(envelope({ available: '1.50', held: '0', total: '1.50' })));
+    const client = new SpicyClient({ providerRequests });
     const balance = await client.balance();
     assert.equal(balance.available, '1.50');
-    assert.equal(fetch.calls[0].url, 'https://api.spicyapi.ai/api/v1/chat/credit');
-    assert.equal(fetch.calls[0].init.headers.Authorization, 'Bearer sk-spicy-test');
-    assert.equal(client.lastRoute, 'direct');
+    assert.equal(providerRequests.calls.length, 1);
+    const call = providerRequests.calls[0];
+    assert.equal(call.url, 'https://api.spicyapi.ai/api/v1/chat/credit');
+    assert.equal(call.method, 'GET');
+    assert.deepEqual(call.auth, { mode: 'bearer' });
+    assert.equal(call.body, undefined);
+    assert.equal(call.headers.Accept, 'application/json');
+    assert.equal('Authorization' in call.headers, false);
+    assert.equal(client.lastRoute, 'server');
 });
 
 test('an API error keeps the server message, code and request id', async () => {
-    const fetch = fakeFetch(() => jsonResponse({ code: 40004, msg: 'resolution: 4k is not served', data: null, request_id: 'req_abc' }, 400));
-    const client = new SpicyClient({ apiKey: 'k', transport: 'direct', fetch });
+    const providerRequests = fakeProviderRequests(() => jsonResponse({ code: 40004, msg: 'resolution: 4k is not served', data: null, request_id: 'req_abc' }, 400));
+    const client = new SpicyClient({ providerRequests });
     await assert.rejects(client.quote('m', { prompt: 'x' }), error => {
         assert.ok(error instanceof SpicyApiError);
         assert.equal(error.code, 40004);
@@ -75,90 +100,42 @@ test('an API error keeps the server message, code and request id', async () => {
         assert.match(error.describe(), /request_id req_abc/);
         return true;
     });
-    assert.equal(fetch.calls.length, 1, 'a 400 is not retried');
+    assert.equal(providerRequests.calls.length, 1, 'a 400 is not retried');
 });
 
 test('a 503 is retried and then succeeds', async () => {
-    const fetch = fakeFetch(
+    const providerRequests = fakeProviderRequests([
         () => jsonResponse({ code: 503, msg: 'busy', request_id: 'r' }, 503, { 'Retry-After': '0' }),
         () => jsonResponse(envelope({ items: [] })),
-    );
-    const client = new SpicyClient({ apiKey: 'k', transport: 'direct', fetch });
+    ]);
+    const client = new SpicyClient({ providerRequests });
     const items = await client.listModels({ modality: 'image', includeSchema: true });
     assert.deepEqual(items, []);
-    assert.equal(fetch.calls.length, 2);
-    assert.equal(fetch.calls[1].url, 'https://api.spicyapi.ai/api/v1/models?modality=image&includeSchema=1');
+    assert.equal(providerRequests.calls.length, 2);
+    assert.equal(providerRequests.calls[1].url, 'https://api.spicyapi.ai/api/v1/models?modality=image&includeSchema=1');
 });
 
-test('auto mode falls back to the SillyTavern proxy when the browser cannot reach the API', async () => {
-    const fetch = fakeFetch(
-        () => { throw new TypeError('Failed to fetch'); },
-        () => jsonResponse(envelope({ quoteId: 'q', estimatedCost: '0.01', maxCharge: '0.01' })),
-        () => jsonResponse(envelope({ quoteId: 'q2', estimatedCost: '0.01', maxCharge: '0.01' })),
-    );
-    const client = new SpicyClient({
-        apiKey: 'k',
-        transport: 'auto',
-        origin: 'http://127.0.0.1:8765',
-        stHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'csrf' }),
-        fetch,
-    });
-    const quote = await client.quote('alibaba/z-image-turbo/text-to-image', { prompt: 'a lighthouse' });
-    assert.equal(quote.quoteId, 'q');
-    assert.equal(fetch.calls.length, 2);
-    assert.ok(fetch.calls[1].url.startsWith('http://127.0.0.1:8765/proxy/https%3A%2F%2Fapi.spicyapi.ai'));
-    assert.equal(fetch.calls[1].init.headers.Authorization, 'Bearer k');
-    assert.equal(fetch.calls[1].init.headers['X-CSRF-Token'], 'csrf');
-    assert.equal(client.lastRoute, 'proxy');
-    // Later calls to the same host go straight to the proxy instead of failing the direct route again.
-    await client.quote('alibaba/z-image-turbo/text-to-image', { prompt: 'a lighthouse' });
-    assert.equal(fetch.calls.length, 3);
-    assert.ok(fetch.calls[2].url.includes('/proxy/'));
-    assert.ok(client.proxiedHosts.has('api.spicyapi.ai'));
-});
-
-test('the proxy fallback is remembered per host', async () => {
-    const fetch = fakeFetch(
-        () => { throw new TypeError('Failed to fetch'); },
-        () => new Response(new Uint8Array([1]), { status: 200, headers: { 'Content-Type': 'image/png' } }),
-        () => jsonResponse(envelope({ available: '1', held: '0', total: '1' })),
-    );
-    const client = new SpicyClient({ apiKey: 'k', transport: 'auto', origin: 'http://localhost:8000', fetch });
-    await client.download('https://files.example/x.png?sig=1');
-    assert.ok(client.proxiedHosts.has('files.example'));
-    await client.balance();
-    assert.equal(fetch.calls[2].url, 'https://api.spicyapi.ai/api/v1/chat/credit', 'the API host is still tried directly');
-});
-
-test('a disabled proxy is reported with how to enable it', async () => {
-    const fetch = fakeFetch(() => new Response('CORS proxy is disabled. Enable it in config.yaml or use the --corsProxy flag.', { status: 404 }));
-    const client = new SpicyClient({ apiKey: 'k', transport: 'proxy', origin: 'http://localhost:8000', fetch });
-    await assert.rejects(client.balance(), error => {
-        assert.equal(error.kind, 'proxy-disabled');
-        assert.match(error.message, /enableCorsProxy/);
+test('a 50302 failure is never retried', async () => {
+    const providerRequests = fakeProviderRequests(() => jsonResponse({ code: 50302, msg: 'upstream failed', request_id: 'r2' }, 503));
+    const client = new SpicyClient({ providerRequests });
+    await assert.rejects(client.createTask('m', { prompt: 'p' }, { idempotencyKey: 'idem-1' }), error => {
+        assert.ok(error instanceof SpicyApiError);
+        assert.equal(error.code, 50302);
         return true;
     });
+    assert.equal(providerRequests.calls.length, 1);
 });
 
-test('direct mode explains a CORS or network failure', async () => {
-    const fetch = fakeFetch(() => { throw new TypeError('Failed to fetch'); });
-    const client = new SpicyClient({ apiKey: 'k', transport: 'direct', fetch });
-    await assert.rejects(client.balance(), error => {
-        assert.equal(error.kind, 'network');
-        assert.match(error.message, /CORS/);
-        return true;
-    });
-    assert.equal(fetch.calls.length, 1);
-});
-
-test('createTask sends the idempotency key, quote and wait', async () => {
-    const fetch = fakeFetch(() => jsonResponse(envelope({ taskId: 'job_1', state: 'queued', estimatedCost: '0.01' })));
-    const client = new SpicyClient({ apiKey: 'k', transport: 'direct', fetch });
+test('createTask passes the object body, idempotency key, quote and wait to providerRequests', async () => {
+    const providerRequests = fakeProviderRequests(() => jsonResponse(envelope({ taskId: 'job_1', state: 'queued', estimatedCost: '0.01' })));
+    const client = new SpicyClient({ providerRequests });
     await client.createTask('m', { prompt: 'p' }, { idempotencyKey: 'idem-1', quoteId: 'q', expectedCost: '0.01', waitSeconds: 20 });
-    const call = fetch.calls[0];
+    const call = providerRequests.calls[0];
     assert.equal(call.url, 'https://api.spicyapi.ai/api/v1/jobs/createTask?wait=20');
-    assert.equal(call.init.headers['Idempotency-Key'], 'idem-1');
-    assert.deepEqual(JSON.parse(call.init.body), { model: 'm', input: { prompt: 'p' }, quoteId: 'q', expectedCost: '0.01' });
+    assert.equal(call.method, 'POST');
+    assert.equal(call.headers['Idempotency-Key'], 'idem-1');
+    assert.deepEqual(call.body, { model: 'm', input: { prompt: 'p' }, quoteId: 'q', expectedCost: '0.01' });
+    assert.deepEqual(call.auth, { mode: 'bearer' });
 });
 
 test('waitForTask polls until the task and its files are ready', async () => {
@@ -167,19 +144,19 @@ test('waitForTask polls until the task and its files are ready', async () => {
         { taskId: 'job_1', state: 'succeeded', output: { assets: [{ pending: true }] } },
         { taskId: 'job_1', state: 'succeeded', cost: '0.01', settled: true, output: { assets: [{ url: 'https://files.example/x.png', mime: 'image/png' }] } },
     ];
-    const fetch = fakeFetch(() => jsonResponse(envelope(states.shift())));
-    const client = new SpicyClient({ apiKey: 'k', transport: 'direct', fetch });
+    const providerRequests = fakeProviderRequests(() => jsonResponse(envelope(states.shift())));
+    const client = new SpicyClient({ providerRequests });
     const seen = [];
     const task = await client.waitForTask('job_1', { initial: { taskId: 'job_1', state: 'queued' }, intervalMs: 1, onUpdate: t => seen.push(t.state) });
     assert.equal(task.state, 'succeeded');
     assert.equal(task.output.assets[0].url, 'https://files.example/x.png');
     assert.deepEqual(seen, ['running', 'succeeded', 'succeeded']);
-    assert.equal(fetch.calls[0].url, 'https://api.spicyapi.ai/api/v1/jobs/recordInfo?taskId=job_1');
+    assert.equal(providerRequests.calls[0].url, 'https://api.spicyapi.ai/api/v1/jobs/recordInfo?taskId=job_1');
 });
 
 test('a finished task returned by createTask needs no polling', async () => {
-    const fetch = fakeFetch(() => { throw new Error('should not poll'); });
-    const client = new SpicyClient({ apiKey: 'k', transport: 'direct', fetch });
+    const providerRequests = fakeProviderRequests(() => { throw new Error('should not poll'); });
+    const client = new SpicyClient({ providerRequests });
     const done = { taskId: 'job_2', state: 'failed', errorCode: 'content_rejected', errorMessage: 'declined' };
     const task = await client.waitForTask('job_2', { initial: done });
     assert.equal(task.state, 'failed');
@@ -188,17 +165,94 @@ test('a finished task returned by createTask needs no polling', async () => {
     assert.match(error.describe(), /job_2/);
 });
 
-test('download does not send the API key', async () => {
+test('a missing server key is a configuration error, not a request', async () => {
+    const providerRequests = fakeProviderRequests(() => { throw new Error('should not be called'); }, { hasKey: false });
+    const client = new SpicyClient({ providerRequests });
+    assert.equal(client.hasKey(), false);
+    await assert.rejects(client.balance(), error => {
+        assert.ok(error instanceof SpicyApiError);
+        assert.equal(error.kind, 'config');
+        assert.match(error.message, /No SpicyAPI key is saved for api\.spicyapi\.ai/);
+        return true;
+    });
+    assert.equal(providerRequests.calls.length, 0);
+});
+
+test('missing providerRequests API reports that SillyTavern 1.20.0+ is required', async () => {
+    const client = new SpicyClient({ providerRequests: null });
+    assert.equal(client.supportsProviderRequests(), false);
+    await assert.rejects(client.balance(), error => {
+        assert.ok(error instanceof SpicyApiError);
+        assert.equal(error.kind, 'unsupported');
+        assert.match(error.message, /1\.20\.0/);
+        return true;
+    });
+});
+
+test('a server "No key is saved" error is surfaced as a configuration error', async () => {
+    const providerRequests = fakeProviderRequests(() => { throw new Error('No key is saved for api.spicyapi.ai.'); });
+    const client = new SpicyClient({ providerRequests });
+    await assert.rejects(client.balance(), error => {
+        assert.ok(error instanceof SpicyApiError);
+        assert.equal(error.kind, 'config');
+        assert.match(error.message, /Click API Key/);
+        return true;
+    });
+});
+
+test('download does not send the API key or call providerRequests', async () => {
+    const providerRequests = fakeProviderRequests(() => { throw new Error('downloads do not use providerRequests'); });
     const fetch = fakeFetch(() => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'Content-Type': 'image/png' } }));
-    const client = new SpicyClient({ apiKey: 'k', transport: 'direct', fetch });
+    const client = new SpicyClient({ providerRequests, transport: 'direct', fetch });
     const blob = await client.download('https://files.example/x.png?sig=1');
     assert.equal(blob.size, 3);
     assert.equal(fetch.calls[0].init.headers, undefined);
+    assert.equal(client.lastRoute, 'direct');
 });
 
-test('a missing key is a configuration error, not a request', async () => {
-    const fetch = fakeFetch(() => { throw new Error('should not be called'); });
-    const client = new SpicyClient({ apiKey: '', transport: 'direct', fetch });
-    await assert.rejects(client.balance(), /No SpicyAPI key/);
-    assert.equal(fetch.calls.length, 0);
+test('download auto mode falls back to SillyTavern proxy and remembers the file host', async () => {
+    const fetch = fakeFetch(
+        () => { throw new TypeError('Failed to fetch'); },
+        () => new Response(new Uint8Array([1]), { status: 200, headers: { 'Content-Type': 'image/png' } }),
+        () => new Response(new Uint8Array([2]), { status: 200, headers: { 'Content-Type': 'image/png' } }),
+    );
+    const client = new SpicyClient({
+        transport: 'auto',
+        origin: 'http://127.0.0.1:8765',
+        stHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'csrf' }),
+        fetch,
+    });
+    await client.download('https://files.example/a.png?sig=1');
+    assert.equal(fetch.calls.length, 2);
+    assert.ok(fetch.calls[1].url.startsWith('http://127.0.0.1:8765/proxy/https%3A%2F%2Ffiles.example'));
+    assert.equal(fetch.calls[1].init.headers['X-CSRF-Token'], 'csrf');
+    assert.equal(fetch.calls[1].init.headers['Content-Type'], undefined, 'GET proxy request drops JSON content-type');
+    assert.equal(client.lastRoute, 'proxy');
+    assert.ok(client.proxiedHosts.has('files.example'));
+
+    // Later downloads from the same host go straight to the proxy.
+    await client.download('https://files.example/b.png?sig=2');
+    assert.equal(fetch.calls.length, 3);
+    assert.ok(fetch.calls[2].url.includes('/proxy/'));
+});
+
+test('a disabled proxy on download is reported with how to enable it', async () => {
+    const fetch = fakeFetch(() => new Response('CORS proxy is disabled. Enable it in config.yaml or use the --corsProxy flag.', { status: 404 }));
+    const client = new SpicyClient({ transport: 'proxy', origin: 'http://localhost:8000', fetch });
+    await assert.rejects(client.download('https://files.example/x.png?sig=1'), error => {
+        assert.equal(error.kind, 'proxy-disabled');
+        assert.match(error.message, /enableCorsProxy/);
+        return true;
+    });
+});
+
+test('direct download explains a CORS or network failure', async () => {
+    const fetch = fakeFetch(() => { throw new TypeError('Failed to fetch'); });
+    const client = new SpicyClient({ transport: 'direct', fetch });
+    await assert.rejects(client.download('https://files.example/x.png?sig=1'), error => {
+        assert.equal(error.kind, 'network');
+        assert.match(error.message, /CORS/);
+        return true;
+    });
+    assert.equal(fetch.calls.length, 1);
 });

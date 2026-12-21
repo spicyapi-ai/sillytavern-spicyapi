@@ -1,10 +1,13 @@
 /**
  * A small SpicyAPI client for the browser.
  *
- * It covers what the extension needs: the model catalogue, the balance, quotes, task creation,
- * polling and result downloads. Requests go straight from the browser to the API by default; when
- * that is not possible (an older API without CORS, a network that blocks it) they can be routed
- * through SillyTavern's own CORS proxy at `/proxy/<url>`, which has to be enabled in config.yaml.
+ * Authenticated API requests (catalogue, balance, quotes, task creation and polling) go through
+ * SillyTavern 1.20.0's `providerRequests` API: the user's API key stays on the SillyTavern server,
+ * bound to the API host, and this extension never reads or stores it.
+ *
+ * Output downloads use signed URLs that carry their own short-lived credential and never send the
+ * API key. Downloads go directly from the browser by default and can optionally fall back to
+ * SillyTavern's CORS proxy at `/proxy/<url>` when enabled in config.yaml.
  *
  * This module has no SillyTavern imports so it can be tested under Node.
  */
@@ -50,7 +53,7 @@ export class SpicyApiError extends Error {
         this.status = status;
         this.code = code;
         this.requestId = requestId;
-        /** api | network | proxy-disabled | proxy-auth | timeout | aborted */
+        /** api | config | unsupported | network | proxy-disabled | proxy-auth | timeout | aborted */
         this.kind = kind;
     }
 
@@ -89,8 +92,7 @@ export class SpicyTaskError extends Error {
  * The URL that sends `target` through SillyTavern's CORS proxy.
  *
  * The target must be URL-encoded as a whole: the proxy reads it from an Express path parameter,
- * which drops the query string of an unencoded URL (and with it `taskId`, `modality` and the
- * signature of a download link).
+ * which drops the query string of an unencoded URL (and with it the signature of a download link).
  * @param {string} origin SillyTavern origin, e.g. http://127.0.0.1:8000
  * @param {string} target Absolute URL to reach
  */
@@ -104,6 +106,15 @@ export function normalizeBaseUrl(value) {
     url = url.replace(/\/+$/, '');
     url = url.replace(/\/(api\/)?v1$/, '');
     return url;
+}
+
+/** Host (with port if any) of a URL, or the original string when it does not parse. */
+export function hostOf(value) {
+    try {
+        return new URL(String(value)).host.toLowerCase();
+    } catch {
+        return String(value || '');
+    }
 }
 
 /** $0.432, $0.0246, $1.08: enough digits to be exact, no trailing zeros beyond the cents. */
@@ -191,32 +202,51 @@ export function newIdempotencyKey() {
 export class SpicyClient {
     /**
      * @param {object} options
-     * @param {string} options.apiKey
+     * @param {{apiVersion?: number, send: Function, hasKey?: Function}|null} [options.providerRequests]
+     *   SillyTavern 1.20.0+ `SillyTavern.getContext().providerRequests`
      * @param {string} [options.baseUrl]
-     * @param {string} [options.transport] auto | direct | proxy
-     * @param {string} [options.origin] SillyTavern origin for the proxy (defaults to location.origin)
+     * @param {string} [options.transport] Download route for signed result files: auto | direct | proxy
+     * @param {string} [options.origin] SillyTavern origin for the CORS proxy (defaults to location.origin)
      * @param {() => Record<string, string>} [options.stHeaders] SillyTavern request headers (CSRF token)
      * @param {typeof fetch} [options.fetch]
      */
-    constructor({ apiKey, baseUrl, transport = TRANSPORTS.AUTO, origin, stHeaders, fetch: fetchImpl } = {}) {
-        this.apiKey = String(apiKey || '').trim();
+    constructor({ providerRequests = null, baseUrl, transport = TRANSPORTS.AUTO, origin, stHeaders, fetch: fetchImpl } = {}) {
+        this.providerRequests = providerRequests;
         this.baseUrl = normalizeBaseUrl(baseUrl);
         this.transport = Object.values(TRANSPORTS).includes(transport) ? transport : TRANSPORTS.AUTO;
         this.origin = origin ?? globalThis.location?.origin ?? '';
         this.stHeaders = stHeaders || (() => ({}));
         this.fetch = fetchImpl || globalThis.fetch.bind(globalThis);
         /**
-         * Hosts the browser could not reach directly in auto mode. Later requests to them go
-         * straight to the proxy instead of failing the direct route again. Kept per host because
-         * the API and the file storage can differ (one may allow cross-origin requests while the
-         * other does not).
+         * File hosts the browser could not reach directly in auto mode. Later downloads from them
+         * go straight to SillyTavern's CORS proxy instead of failing the direct route again.
          */
         this.proxiedHosts = new Set();
-        /** How the last successful request travelled: direct or proxy. */
+        /** How the last successful request travelled: server, direct or proxy. */
         this.lastRoute = '';
     }
 
-    // -- Transport ---------------------------------------------------------
+    /** True when SillyTavern exposes the keyed provider requests API (1.20.0+). */
+    supportsProviderRequests() {
+        return Boolean(
+            this.providerRequests
+            && typeof this.providerRequests.send === 'function'
+            && (this.providerRequests.apiVersion === undefined || this.providerRequests.apiVersion === 1),
+        );
+    }
+
+    /** True when a server-side key is saved for the configured API host. */
+    hasKey() {
+        if (!this.supportsProviderRequests()) return false;
+        if (typeof this.providerRequests.hasKey !== 'function') return true;
+        try {
+            return Boolean(this.providerRequests.hasKey(this.baseUrl));
+        } catch {
+            return false;
+        }
+    }
+
+    // -- Download transport (unauthenticated signed result URLs) -----------
 
     async #viaProxy(target, init) {
         const headers = { ...this.stHeaders(), ...(init.headers || {}) };
@@ -233,14 +263,14 @@ export class SpicyClient {
             const text = await response.clone().text().catch(() => '');
             if (/CORS proxy is disabled/i.test(text)) {
                 throw new SpicyApiError(
-                    'SillyTavern\'s CORS proxy is turned off. Set enableCorsProxy: true in config.yaml (or start SillyTavern with --corsProxy) and restart it, or switch the SpicyAPI connection to Direct.',
+                    'SillyTavern\'s CORS proxy is turned off. Set enableCorsProxy: true in config.yaml (or start SillyTavern with --corsProxy) and restart it, or switch the SpicyAPI download route to Direct.',
                     { status: 404, kind: 'proxy-disabled' },
                 );
             }
         }
         if (response.status === 401 && /basic/i.test(response.headers.get('WWW-Authenticate') || '')) {
             throw new SpicyApiError(
-                'SillyTavern\'s basic authentication rejects requests that carry an API key, so its CORS proxy cannot be used here. Switch the SpicyAPI connection to Direct.',
+                'SillyTavern\'s basic authentication rejected the proxy request. Switch the SpicyAPI download route to Direct.',
                 { status: 401, kind: 'proxy-auth' },
             );
         }
@@ -249,15 +279,12 @@ export class SpicyClient {
     }
 
     /**
-     * Sends one request by the configured route. In auto mode a request that the browser could not
-     * send at all (a TypeError from fetch: network failure or a CORS rejection) is sent again
-     * through the proxy; that is safe for writes because every billable call carries an
-     * Idempotency-Key.
+     * Sends an unauthenticated download request by the configured route. In auto mode a request
+     * the browser could not send at all (a TypeError from fetch: network failure or a CORS
+     * rejection) is retried through SillyTavern's CORS proxy.
      */
-    async send(target, init) {
-        const host = (() => {
-            try { return new URL(target).host; } catch { return String(target); }
-        })();
+    async sendDownload(target, init) {
+        const host = hostOf(target);
         if (this.transport === TRANSPORTS.PROXY || (this.transport === TRANSPORTS.AUTO && this.proxiedHosts.has(host))) {
             return this.#viaProxy(target, init);
         }
@@ -286,43 +313,57 @@ export class SpicyClient {
                 }
             }
             throw new SpicyApiError(
-                `The browser could not reach ${host} (network error or CORS). If your SillyTavern has its CORS proxy enabled, set the SpicyAPI connection to Auto or SillyTavern proxy.`,
+                `The browser could not reach ${host} (network error or CORS). If your SillyTavern has its CORS proxy enabled, set the SpicyAPI download route to Auto or SillyTavern proxy.`,
                 { kind: 'network' },
             );
         }
     }
 
-    #authHeaders() {
-        if (!this.apiKey) {
-            throw new SpicyApiError('No SpicyAPI key is set. Paste one in Extensions > SpicyAPI (create it at https://spicyapi.ai/console/keys).', { kind: 'config' });
+    // -- Keyed provider requests (server-side API key) ---------------------
+
+    #assertReady() {
+        if (!this.supportsProviderRequests()) {
+            throw new SpicyApiError(
+                'This extension needs SillyTavern 1.20.0 or newer so your API key stays on the SillyTavern server.',
+                { kind: 'unsupported' },
+            );
         }
-        return { Authorization: `Bearer ${this.apiKey}`, Accept: 'application/json' };
+        if (!this.hasKey()) {
+            throw new SpicyApiError(
+                `No SpicyAPI key is saved for ${hostOf(this.baseUrl)}. Click API Key in Extensions > SpicyAPI (create one at https://spicyapi.ai/console/keys).`,
+                { kind: 'config' },
+            );
+        }
     }
 
-    // -- Envelope requests -------------------------------------------------
-
     /**
-     * Calls an endpoint that answers with the `{code, msg, data, request_id}` envelope.
-     * @param {string} method
+     * Calls an endpoint that answers with the `{code, msg, data, request_id}` envelope through
+     * SillyTavern's keyed provider request proxy.
+     * @param {'GET'|'POST'} method
      * @param {string} path Path under the base URL, starting with /
      * @param {{body?: any, headers?: Record<string,string>, retry?: boolean, timeoutMs?: number, signal?: AbortSignal}} [options]
      */
     async request(method, path, { body, headers, retry = true, timeoutMs = REQUEST_TIMEOUT_MS, signal } = {}) {
-        const payload = body === undefined ? undefined : JSON.stringify(body);
-        const requestHeaders = { ...this.#authHeaders(), ...(headers || {}) };
-        if (payload !== undefined) requestHeaders['Content-Type'] = 'application/json';
+        this.#assertReady();
+
+        const requestHeaders = { Accept: 'application/json', ...(headers || {}) };
+        const req = {
+            url: `${this.baseUrl}${path}`,
+            method,
+            headers: requestHeaders,
+            auth: { mode: 'bearer' },
+        };
+        if (body !== undefined) {
+            req.body = body;
+        }
 
         for (let attempt = 0; ; attempt++) {
             const timer = timeoutSignal(timeoutMs, signal);
             let response;
             let raw;
             try {
-                response = await this.send(`${this.baseUrl}${path}`, {
-                    method,
-                    headers: requestHeaders,
-                    body: payload,
-                    signal: timer.signal,
-                });
+                response = await this.providerRequests.send({ ...req, signal: timer.signal });
+                this.lastRoute = 'server';
                 raw = await response.text();
             } catch (error) {
                 timer.done();
@@ -334,12 +375,23 @@ export class SpicyClient {
                     }
                     throw new SpicyApiError(`SpicyAPI did not answer within ${Math.round(timeoutMs / 1000)} seconds.`, { kind: 'timeout' });
                 }
-                throw error;
+                if (error instanceof SpicyApiError) throw error;
+                const message = String(error?.message || error || 'Provider request failed.');
+                if (/no key is saved/i.test(message)) {
+                    throw new SpicyApiError(
+                        `No SpicyAPI key is saved for ${hostOf(this.baseUrl)}. Click API Key in Extensions > SpicyAPI (create one at https://spicyapi.ai/console/keys).`,
+                        { kind: 'config' },
+                    );
+                }
+                throw new SpicyApiError(
+                    `Could not reach ${hostOf(this.baseUrl)} through SillyTavern: ${message}`,
+                    { kind: 'network' },
+                );
             }
             timer.done();
 
             const status = response.status;
-            const retryAfter = parseRetryAfter(response.headers.get('Retry-After'));
+            const retryAfter = parseRetryAfter(response.headers?.get?.('Retry-After'));
             let envelope;
             try {
                 envelope = JSON.parse(raw);
@@ -459,7 +511,7 @@ export class SpicyClient {
                 task = await this.getTask(taskId, { signal });
             } catch (error) {
                 // One failed poll is not a failed task: keep polling while the budget lasts.
-                if (error instanceof SpicyApiError && (error.kind === 'aborted' || (error.status && error.status < 500 && error.status !== 408 && error.status !== 429))) {
+                if (error instanceof SpicyApiError && (error.kind === 'aborted' || error.kind === 'config' || error.kind === 'unsupported' || (error.status && error.status < 500 && error.status !== 408 && error.status !== 429))) {
                     throw error;
                 }
                 task = null;
@@ -481,7 +533,7 @@ export class SpicyClient {
         for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
             const timer = timeoutSignal(DOWNLOAD_TIMEOUT_MS, signal);
             try {
-                const response = await this.send(url, { method: 'GET', signal: timer.signal });
+                const response = await this.sendDownload(url, { method: 'GET', signal: timer.signal });
                 if (response.ok) {
                     const blob = await response.blob();
                     timer.done();
