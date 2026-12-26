@@ -45,7 +45,9 @@ import {
     validOptionValue,
 } from './src/catalog.js';
 import {
+    isInlineDataUri,
     isStaleUploadError,
+    mediaForQuote,
     mediaTypeForMime,
     pictureForApi,
     resetUploadFallbackState,
@@ -145,10 +147,41 @@ function browserSessionStorage() {
     }
 }
 
-// Persistent TTL + single-flight cache for the model catalogue, avoiding 3 full catalog fetches on every reload.
+const KEY_EPOCH_STORAGE_KEY = 'spicyapi_key_epoch_v1';
+
+// Persistent TTL + single-flight cache for the model catalogue, keyed by baseUrl + key scope.
 const catalogCache = createCatalogCache({ storage: browserStorage() });
-// Content-hash cache for direct-uploaded avatars and reference pictures (`spicy://f/...`).
+// Content-hash cache for direct-uploaded avatars and reference pictures (`spicy://f/...`),
+// kept strictly in memory + sessionStorage (never localStorage).
 const uploadCache = createUploadCache({ storage: browserSessionStorage() });
+
+function currentKeyEpoch() {
+    const store = browserStorage();
+    if (!store) return '0';
+    try {
+        return store.getItem(KEY_EPOCH_STORAGE_KEY) || '0';
+    } catch {
+        return '0';
+    }
+}
+
+function bumpKeyEpoch() {
+    const next = String(Date.now());
+    const store = browserStorage();
+    if (store) {
+        try {
+            store.setItem(KEY_EPOCH_STORAGE_KEY, next);
+        } catch {
+            // Ignore storage errors.
+        }
+    }
+    return next;
+}
+
+/** Per-host + per-key cache namespace (rotates whenever the user saves/rotates/deletes the server key). */
+function currentAccountScope() {
+    return `${currentKeyName() || 'default'}:${currentKeyEpoch()}`;
+}
 
 // What automatic pictures cost today, kept in this browser.
 const autoSpend = createDailySpendStore(browserStorage(), AUTO_SPEND_STORAGE_KEY);
@@ -311,8 +344,9 @@ function describeQuote(quote) {
 async function loadCatalog({ force = false } = {}) {
     const api = client();
     const baseUrl = api.baseUrl;
+    const accountScope = currentAccountScope();
     if (!force) {
-        const fresh = catalogCache.getFresh(baseUrl);
+        const fresh = catalogCache.getFresh(baseUrl, accountScope);
         if (fresh) {
             catalog.items = fresh;
             catalog.loaded = true;
@@ -323,6 +357,7 @@ async function loadCatalog({ force = false } = {}) {
     }
     catalog.loading = catalogCache.load({
         baseUrl,
+        accountScope,
         force,
         fetcher: async () => {
             const [images, videos, texts] = await Promise.all([
@@ -676,10 +711,11 @@ async function generate(job) {
     let sourceImageUrl = null;
     let sourceReferenceUrl = null;
     const usedUploadKeys = new Set();
+    const accountScope = currentAccountScope();
 
     const prepareMedia = async () => {
         usedUploadKeys.clear();
-        const mediaOpts = { api, uploadCache, usedCacheKeys: usedUploadKeys };
+        const mediaOpts = { api, uploadCache, accountScope, usedCacheKeys: usedUploadKeys };
         if (kind === 'i2v') {
             if (!job.imageUrl) throw new Error('There is no picture to animate.');
             sourceImageUrl = job.imageUrl;
@@ -696,6 +732,14 @@ async function generate(job) {
             }
         }
     };
+
+    const usesInlineFallback = () => isInlineDataUri(image) || isInlineDataUri(reference);
+    const quoteInputFor = promptText => buildInput(model, {
+        prompt: promptText,
+        image: mediaForQuote(image),
+        reference: mediaForQuote(reference),
+        options,
+    });
 
     const retryWithFreshUploads = async fn => {
         try {
@@ -716,9 +760,10 @@ async function generate(job) {
     const canWrite = context.onlineStatus !== 'no_connection';
     if (job.edit || (!prompt && (s.reviewPrompts || !canWrite))) {
         // Price it with a stand-in prompt first so the editor can show what the run will cost.
+        // If direct upload fell back to inline Base64, quote uses a tiny 1x1 PNG so Base64 is sent only once on createTask.
         let preview = null;
         try {
-            preview = await retryWithFreshUploads(() => api.quote(model.model, buildInput(model, { prompt: PRICE_CHECK_PROMPT, image, reference, options })));
+            preview = await retryWithFreshUploads(() => api.quote(model.model, quoteInputFor(PRICE_CHECK_PROMPT)));
             enforceLimit(preview);
         } catch (error) {
             if (!(error instanceof SpicyApiError)) throw error;
@@ -741,11 +786,8 @@ async function generate(job) {
     }
 
     // 2. The exact quote, the limit and, when needed, a confirmation.
+    let quote = await retryWithFreshUploads(() => api.quote(model.model, quoteInputFor(prompt)));
     let input = buildInput(model, { prompt, image, reference, options });
-    let quote = await retryWithFreshUploads(() => {
-        input = buildInput(model, { prompt, image, reference, options });
-        return api.quote(model.model, input);
-    });
     enforceLimit(quote);
     const alreadyShown = shownWorst !== null && worstCase(quote) <= shownWorst;
     if (job.auto) {
@@ -770,32 +812,52 @@ async function generate(job) {
         charged = true;
         job.onCharge?.(Number(amount) || 0);
     };
+    const submitTask = (idempotencyKey, currentQuote, currentInput) => api.createTask(model.model, currentInput, {
+        idempotencyKey,
+        // When inline fallback used a placeholder PNG during quote, omit quoteId (whose request hash
+        // binds the placeholder) while still enforcing expectedCost on the real payload.
+        quoteId: usesInlineFallback() ? undefined : currentQuote.quoteId,
+        expectedCost: currentQuote.estimatedCost,
+        waitSeconds: CREATE_WAIT_SECONDS,
+    });
     try {
-        const idempotencyKey = newIdempotencyKey();
+        let idempotencyKey = newIdempotencyKey();
         let accepted;
-        try {
-            accepted = await api.createTask(model.model, input, {
-                idempotencyKey,
-                quoteId: quote.quoteId,
-                expectedCost: quote.estimatedCost,
-                waitSeconds: CREATE_WAIT_SECONDS,
-            });
-        } catch (error) {
-            if (!(error instanceof SpicyApiError) || error.code !== 40901) throw error;
-            const fresh = await api.quote(model.model, input);
-            enforceLimit(fresh);
-            if (job.auto) {
-                if (worstCase(fresh) > worstCase(quote)) await gateAutoRun(model, fresh, prompt, job.autoHold);
-            } else if (worstCase(fresh) > worstCase(quote) && overConfirmAmount(fresh)) {
-                await confirmSpend(model, fresh);
+        let retriedStaleUpload = false;
+        for (;;) {
+            try {
+                accepted = await submitTask(idempotencyKey, quote, input);
+                break;
+            } catch (error) {
+                if (!retriedStaleUpload && usedUploadKeys.size > 0 && isStaleUploadError(error)) {
+                    // Cached spicy:// reference expired between quote and createTask: evict, re-upload once, and use a new idempotency key for the new input.
+                    retriedStaleUpload = true;
+                    for (const key of usedUploadKeys) uploadCache.delete(key);
+                    await prepareMedia();
+                    input = buildInput(model, { prompt, image, reference, options });
+                    quote = await api.quote(model.model, quoteInputFor(prompt));
+                    enforceLimit(quote);
+                    idempotencyKey = newIdempotencyKey();
+                    continue;
+                }
+                if (!(error instanceof SpicyApiError) || error.code !== 40901) throw error;
+                // On 40901 price change, re-quote with the actual input and retry under the same idempotency key.
+                const fresh = await api.quote(model.model, input);
+                enforceLimit(fresh);
+                if (job.auto) {
+                    if (worstCase(fresh) > worstCase(quote)) await gateAutoRun(model, fresh, prompt, job.autoHold);
+                } else if (worstCase(fresh) > worstCase(quote) && overConfirmAmount(fresh)) {
+                    await confirmSpend(model, fresh);
+                }
+                quote = fresh;
+                accepted = await api.createTask(model.model, input, {
+                    idempotencyKey,
+                    quoteId: quote.quoteId,
+                    expectedCost: quote.estimatedCost,
+                    waitSeconds: CREATE_WAIT_SECONDS,
+                });
+                break;
             }
-            quote = fresh;
-            accepted = await api.createTask(model.model, input, {
-                idempotencyKey,
-                quoteId: quote.quoteId,
-                expectedCost: quote.estimatedCost,
-                waitSeconds: CREATE_WAIT_SECONDS,
-            });
         }
         taskId = String(accepted?.taskId || '');
         if (abort.signal.aborted && !TERMINAL_STATES.has(accepted?.state)) throw abort.signal.reason;
@@ -1213,8 +1275,9 @@ function renderKeyButton() {
 
 function onSecretChanged(secretKey) {
     if (!secretKey || secretKey !== currentKeyName()) return;
+    bumpKeyEpoch();
     catalog.loaded = false;
-    catalogCache.invalidate(settings().baseUrl);
+    catalogCache.invalidate();
     uploadCache.clear();
     resetUploadFallbackState();
     if (hasApiKey()) {

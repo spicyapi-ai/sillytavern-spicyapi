@@ -513,8 +513,8 @@ export class SpicyClient {
         });
     }
 
-    getTask(taskId, { signal } = {}) {
-        return this.request('GET', `/api/v1/jobs/recordInfo?${new URLSearchParams({ taskId })}`, { signal });
+    getTask(taskId, { signal, retry = true } = {}) {
+        return this.request('GET', `/api/v1/jobs/recordInfo?${new URLSearchParams({ taskId })}`, { signal, retry });
     }
 
     /**
@@ -593,7 +593,8 @@ export class SpicyClient {
             }
 
             try {
-                const task = await this.getTask(taskId, { signal });
+                // Disable inner request() retries here so polling never multiplies inner and outer retry loops.
+                const task = await this.getTask(taskId, { signal, retry: false });
                 errorStreak = 0;
                 onUpdate?.(task, now() - started);
                 const state = task.state;

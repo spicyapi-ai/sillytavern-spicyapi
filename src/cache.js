@@ -30,8 +30,8 @@ export function createCatalogCache({
     /** @type {Map<string, number>} */
     const generations = new Map();
 
-    function keyFor(baseUrl) {
-        return normalizeBaseUrl(baseUrl);
+    function keyFor(baseUrl, accountScope = '') {
+        return `${normalizeBaseUrl(baseUrl)}|${String(accountScope || '')}`;
     }
 
     function nextGen(key) {
@@ -46,7 +46,7 @@ export function createCatalogCache({
             const raw = storage.getItem(storageKey);
             if (!raw) return null;
             const parsed = JSON.parse(raw);
-            if (!parsed || parsed.version !== 1 || parsed.baseUrl !== key) return null;
+            if (!parsed || parsed.version !== 2 || parsed.cacheKey !== key) return null;
             if (!Array.isArray(parsed.items) || parsed.items.length === 0) return null;
             if (typeof parsed.fetchedAt !== 'number' || !Number.isFinite(parsed.fetchedAt)) return null;
             if (now() - parsed.fetchedAt >= ttlMs) return null;
@@ -60,8 +60,8 @@ export function createCatalogCache({
         if (!storage) return;
         try {
             storage.setItem(storageKey, JSON.stringify({
-                version: 1,
-                baseUrl: key,
+                version: 2,
+                cacheKey: key,
                 fetchedAt: entry.fetchedAt,
                 items: entry.items,
             }));
@@ -70,8 +70,8 @@ export function createCatalogCache({
         }
     }
 
-    function getFresh(baseUrl) {
-        const key = keyFor(baseUrl);
+    function getFresh(baseUrl, accountScope = '') {
+        const key = keyFor(baseUrl, accountScope);
         const mem = memory.get(key);
         if (mem && now() - mem.fetchedAt < ttlMs) {
             return mem.items;
@@ -86,12 +86,13 @@ export function createCatalogCache({
 
     /**
      * Returns cached items when fresh, deduplicates concurrent fetches, and persists results.
-     * @param {{baseUrl: string, fetcher: () => Promise<any[]>, force?: boolean}} options
+     * Failures never overwrite an existing cached entry.
+     * @param {{baseUrl: string, accountScope?: string, fetcher: () => Promise<any[]>, force?: boolean}} options
      */
-    async function load({ baseUrl, fetcher, force = false }) {
-        const key = keyFor(baseUrl);
+    async function load({ baseUrl, accountScope = '', fetcher, force = false }) {
+        const key = keyFor(baseUrl, accountScope);
         if (!force) {
-            const fresh = getFresh(key);
+            const fresh = getFresh(baseUrl, accountScope);
             if (fresh) return fresh;
             const pending = inflight.get(key);
             if (pending) return pending;
@@ -122,27 +123,37 @@ export function createCatalogCache({
         }
     }
 
-    function invalidate(baseUrl) {
-        const key = baseUrl ? keyFor(baseUrl) : null;
-        if (key) {
-            nextGen(key);
-            memory.delete(key);
-            inflight.delete(key);
-        } else {
-            for (const k of memory.keys()) nextGen(k);
-            for (const k of inflight.keys()) nextGen(k);
-            memory.clear();
-            inflight.clear();
+    function invalidate(baseUrl, accountScope) {
+        const prefix = baseUrl
+            ? (accountScope !== undefined ? keyFor(baseUrl, accountScope) : `${normalizeBaseUrl(baseUrl)}|`)
+            : null;
+        const matches = (k) => {
+            if (!prefix) return true;
+            return accountScope !== undefined ? k === prefix : k.startsWith(prefix);
+        };
+        for (const k of [...memory.keys()]) {
+            if (matches(k)) {
+                nextGen(k);
+                memory.delete(k);
+            }
+        }
+        for (const k of [...inflight.keys()]) {
+            if (matches(k)) {
+                nextGen(k);
+                inflight.delete(k);
+            }
         }
         if (storage) {
             try {
-                if (!key) {
+                if (!prefix) {
                     storage.removeItem(storageKey);
                 } else {
                     const raw = storage.getItem(storageKey);
                     if (raw) {
                         const parsed = JSON.parse(raw);
-                        if (!parsed || parsed.baseUrl === key) storage.removeItem(storageKey);
+                        if (!parsed || typeof parsed.cacheKey !== 'string' || matches(parsed.cacheKey)) {
+                            storage.removeItem(storageKey);
+                        }
                     }
                 }
             } catch {
@@ -227,8 +238,8 @@ export function createUploadCache({
         }
     }
 
-    function makeKey(baseUrl, contentType, hash) {
-        return `${hostOf(normalizeBaseUrl(baseUrl))}|${String(contentType || '').toLowerCase()}|${hash}`;
+    function makeKey(baseUrl, contentType, hash, accountScope = '') {
+        return `${hostOf(normalizeBaseUrl(baseUrl))}|${String(accountScope || '')}|${String(contentType || '').toLowerCase()}|${hash}`;
     }
 
     function get(key) {

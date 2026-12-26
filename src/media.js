@@ -111,6 +111,22 @@ export async function contentHashHex(bytes) {
     return `fnv-${bytes.length.toString(16)}-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
 }
 
+// Valid 1x1 PNG (67 bytes) used for quote calls when direct upload fell back to inline Base64,
+// so a 1.33 MiB inline data URI is sent only once (on createTask) instead of three times.
+export const QUOTE_PLACEHOLDER_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+export function isInlineDataUri(value) {
+    return typeof value === 'string' && value.startsWith('data:image/');
+}
+
+/**
+ * Replaces inline Base64 data URIs with a tiny valid 1x1 PNG for quote calls, while preserving
+ * short `spicy://f/...` and `https://...` URLs verbatim.
+ */
+export function mediaForQuote(value) {
+    return isInlineDataUri(value) ? QUOTE_PLACEHOLDER_PNG : value;
+}
+
 /** True when a SpicyApiError indicates an expired/purged cached `spicy://` upload rather than a model parameter error. */
 export function isStaleUploadError(error) {
     return error instanceof SpicyApiError && error.status === 400 && (error.code === null || error.code === 400);
@@ -159,13 +175,14 @@ export function isSameOrigin(url) {
  * @param {{
  *   api?: {baseUrl: string, uploadBytes?: Function}|null,
  *   uploadCache?: {makeKey: Function, getOrUpload: Function}|null,
+ *   accountScope?: string,
  *   usedCacheKeys?: Set<string>|null,
  *   signal?: AbortSignal,
  *   now?: () => number,
  * }} [options]
  * @returns {Promise<string>}
  */
-export async function resolveBlobForApi(blob, { api = null, uploadCache = null, usedCacheKeys = null, signal, now = () => Date.now() } = {}) {
+export async function resolveBlobForApi(blob, { api = null, uploadCache = null, accountScope = '', usedCacheKeys = null, signal, now = () => Date.now() } = {}) {
     const uploadReady = await prepareBlobForUpload(blob);
     const canUpload = Boolean(api && typeof api.uploadBytes === 'function' && uploadReady);
 
@@ -178,7 +195,7 @@ export async function resolveBlobForApi(blob, { api = null, uploadCache = null, 
                 if (uploadCache) {
                     const bytes = new Uint8Array(await uploadReady.arrayBuffer());
                     const hash = await contentHashHex(bytes);
-                    const cacheKey = uploadCache.makeKey(api.baseUrl, mime, hash);
+                    const cacheKey = uploadCache.makeKey(api.baseUrl, mime, hash, accountScope);
                     const { uri } = await uploadCache.getOrUpload(cacheKey, () => api.uploadBytes(uploadReady, mime, { signal }));
                     usedCacheKeys?.add(cacheKey);
                     return uri;

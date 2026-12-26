@@ -429,3 +429,30 @@ test('uploadBytes performs upload-url -> direct PUT without API key -> file comm
     assert.equal(providerRequests.calls.length, 2);
     assert.equal(fetch.calls.length, 1);
 });
+
+test('waitForTask disables inner request retries so transient 503 does not multiply retry loops', async () => {
+    const sleeps = [];
+    let clock = 0;
+    const providerRequests = fakeProviderRequests([
+        () => jsonResponse({ code: 503, msg: 'busy' }, 503),
+        () => jsonResponse(envelope({ taskId: 'job_single_layer', state: 'succeeded', output: { assets: [{ url: 'https://files.example/x.png' }] } })),
+    ]);
+    const client = new SpicyClient({ providerRequests });
+
+    const task = await client.waitForTask('job_single_layer', {
+        intervalMs: 2000,
+        timeoutMs: 60_000,
+        sleep: async ms => {
+            sleeps.push(ms);
+            clock += ms;
+        },
+        random: () => 0,
+        isHidden: () => false,
+        now: () => clock,
+    });
+
+    assert.equal(task.state, 'succeeded');
+    // Exactly 1 failed HTTP attempt + 1 succeeded HTTP attempt (NOT 4 + 1 from inner MAX_RETRIES).
+    assert.equal(providerRequests.calls.length, 2);
+    assert.deepEqual(sleeps, [2000]);
+});

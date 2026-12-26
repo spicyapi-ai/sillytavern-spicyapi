@@ -4,7 +4,10 @@ import { test } from 'node:test';
 import { createCatalogCache, createUploadCache } from '../src/cache.js';
 import { SpicyApiError } from '../src/client.js';
 import {
+    QUOTE_PLACEHOLDER_PNG,
+    isInlineDataUri,
     isStaleUploadError,
+    mediaForQuote,
     resetUploadFallbackState,
     resolveBlobForApi,
 } from '../src/media.js';
@@ -169,4 +172,48 @@ test('resolveBlobForApi does not swallow authentication/config errors during upl
     };
     const avatar = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'image/png' });
     await assert.rejects(resolveBlobForApi(avatar, { api }), error => error instanceof SpicyApiError && error.status === 401);
+});
+
+test('catalogCache isolates entries by accountScope and never overwrites cached data when refresh fails', async () => {
+    const storage = memoryStorage();
+    let clock = 1_000_000;
+    const cache = createCatalogCache({ storage, ttlMs: 60_000, now: () => clock });
+
+    const acctA = await cache.load({
+        baseUrl: 'https://api.spicyapi.ai',
+        accountScope: 'key-a:1',
+        fetcher: async () => [{ model: 'flux/2/text-to-image', price: '0.01' }],
+    });
+    assert.equal(acctA[0].price, '0.01');
+
+    // Different accountScope (different API key / pricing tier) must not reuse acctA's catalog.
+    assert.equal(cache.getFresh('https://api.spicyapi.ai', 'key-b:1'), null);
+
+    // Failed force refresh must NOT overwrite acctA's existing cached catalog.
+    await assert.rejects(
+        cache.load({
+            baseUrl: 'https://api.spicyapi.ai',
+            accountScope: 'key-a:1',
+            force: true,
+            fetcher: async () => { throw new Error('upstream down'); },
+        }),
+        /upstream down/,
+    );
+    const preserved = cache.getFresh('https://api.spicyapi.ai', 'key-a:1');
+    assert.equal(preserved?.[0]?.price, '0.01');
+});
+
+test('uploadCache isolates by accountScope and mediaForQuote shrinks inline Base64 fallback for quote requests', () => {
+    const cache = createUploadCache({ storage: memoryStorage() });
+    const keyA = cache.makeKey('https://api.spicyapi.ai', 'image/png', 'h1', 'acct-a:1');
+    const keyB = cache.makeKey('https://api.spicyapi.ai', 'image/png', 'h1', 'acct-b:1');
+    assert.notEqual(keyA, keyB);
+    cache.set(keyA, 'spicy://f/fil_a', Date.now() + 3600_000);
+    assert.equal(cache.get(keyB), null);
+
+    const bigInline = `data:image/jpeg;base64,${'A'.repeat(200_000)}`;
+    assert.equal(isInlineDataUri(bigInline), true);
+    assert.equal(mediaForQuote(bigInline), QUOTE_PLACEHOLDER_PNG);
+    assert.equal(mediaForQuote('spicy://f/fil_a'), 'spicy://f/fil_a');
+    assert.equal(mediaForQuote('https://example.com/pic.png'), 'https://example.com/pic.png');
 });
