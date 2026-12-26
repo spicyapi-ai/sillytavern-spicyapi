@@ -1,17 +1,27 @@
 /**
  * Moving pictures and clips between SillyTavern, the browser and SpicyAPI.
  *
- * Reference pictures (an avatar, an image in the chat) are sent to SpicyAPI inline as a data URI,
- * which the API accepts for images up to 1 MiB, so no separate upload step is needed. Results are
- * downloaded and saved into SillyTavern's own image folder, so they keep working after the
- * short-lived download link expires.
+ * Local reference pictures (an avatar or a chat image) are uploaded once through SpicyAPI's
+ * direct-upload flow (`/api/v1/common/upload-url` -> PUT -> `/api/v1/files/{id}/commit`) and
+ * cached by content hash as short `spicy://f/...` URIs, eliminating repeated ~1.33 MiB Base64
+ * payloads across preview quote, exact quote and createTask. If direct upload is unavailable
+ * (e.g. CORS or proxy restriction), it falls back cleanly to a resized inline data URI.
  */
 
-// The API accepts inline images up to 1 MiB decoded, 8192 px per side and 8,388,608 px in total.
-// Stay a little under each limit.
+import { SpicyApiError, hostOf } from './client.js';
+
+// Inline data URI fallback limits (API accepts up to 1 MiB decoded, 8192 px per side, 8,388,608 px).
 const INLINE_MAX_BYTES = 1_000_000;
 const INLINE_MAX_SIDE = 2048;
 const INLINE_MAX_PIXELS = 4_194_304;
+
+// Direct image upload limit (API accepts JPEG, PNG, WebP, GIF up to 10 MiB).
+const UPLOAD_MAX_BYTES = 9_500_000;
+const UPLOAD_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const UPLOAD_FALLBACK_COOLDOWN_MS = 5 * 60_000;
+
+/** Hosts where direct upload recently failed with a transport/endpoint error -> cooldown until ms. */
+const uploadCooldownUntil = new Map();
 
 const EXTENSION_BY_MIME = {
     'image/png': 'png',
@@ -42,25 +52,86 @@ export function mediaTypeForMime(mime) {
 }
 
 /** Base64 (without the data: prefix) of a Blob. */
-export function blobToBase64(blob) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-            const result = String(reader.result || '');
-            resolve(result.slice(result.indexOf(',') + 1));
-        };
-        reader.onerror = () => reject(reader.error || new Error('Could not read the file.'));
-        reader.readAsDataURL(blob);
-    });
+export async function blobToBase64(blob) {
+    if (typeof FileReader === 'function') {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+                const result = String(reader.result || '');
+                resolve(result.slice(result.indexOf(',') + 1));
+            };
+            reader.onerror = () => reject(reader.error || new Error('Could not read the file.'));
+            reader.readAsDataURL(blob);
+        });
+    }
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (typeof Buffer === 'function') return Buffer.from(bytes).toString('base64');
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary);
 }
 
-function blobToDataUri(blob) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(reader.error || new Error('Could not read the file.'));
-        reader.readAsDataURL(blob);
-    });
+async function blobToDataUri(blob) {
+    if (typeof FileReader === 'function') {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(reader.error || new Error('Could not read the file.'));
+            reader.readAsDataURL(blob);
+        });
+    }
+    const base64 = await blobToBase64(blob);
+    return `data:${blob.type || 'application/octet-stream'};base64,${base64}`;
+}
+
+/**
+ * Computes a deterministic content fingerprint for a binary buffer.
+ * Uses WebCrypto SHA-256 when available (HTTPS, localhost, Node) and falls back to a
+ * deterministic dual-FNV-1a digest over plain HTTP LAN origins where `crypto.subtle` is absent.
+ * @param {Uint8Array} bytes
+ * @returns {Promise<string>}
+ */
+export async function contentHashHex(bytes) {
+    if (globalThis.crypto?.subtle?.digest) {
+        try {
+            const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+            return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+        } catch {
+            // Fall through to pure-JS hash.
+        }
+    }
+    // Dual 32-bit FNV-1a + length for plain-HTTP fallback (avoids collisions without WebCrypto).
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i];
+        h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ ((b + i) & 0xff), 0x85ebca6b) >>> 0;
+    }
+    return `fnv-${bytes.length.toString(16)}-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+/** True when a SpicyApiError indicates an expired/purged cached `spicy://` upload rather than a model parameter error. */
+export function isStaleUploadError(error) {
+    return error instanceof SpicyApiError && error.status === 400 && (error.code === null || error.code === 400);
+}
+
+/** Clears per-host direct-upload cooldown state (useful on baseUrl change or tests). */
+export function resetUploadFallbackState() {
+    uploadCooldownUntil.clear();
+}
+
+function shouldFallbackFromUploadError(error) {
+    if (!(error instanceof SpicyApiError)) return true;
+    if (error.kind === 'aborted' || error.kind === 'config' || error.kind === 'unsupported') return false;
+    if (error.status === 401 || error.status === 403) return false;
+    return true;
+}
+
+function normalizeImageMime(type) {
+    const clean = String(type || '').split(';')[0].trim().toLowerCase();
+    if (clean === 'image/jpg') return 'image/jpeg';
+    return clean;
 }
 
 function canvasToBlob(canvas, type, quality) {
@@ -72,47 +143,146 @@ function canvasToBlob(canvas, type, quality) {
 /** True when a URL points at this SillyTavern server (or is relative to it). */
 export function isSameOrigin(url) {
     try {
-        return new URL(url, location.href).origin === location.origin;
+        const base = globalThis.location?.href || 'http://127.0.0.1';
+        return new URL(url, base).origin === new URL(base).origin;
     } catch {
         return false;
     }
 }
 
 /**
- * A picture from SillyTavern (an avatar or a chat image) as a data URI SpicyAPI accepts inline.
- * Pictures that are too large are scaled down and re-encoded as JPEG.
+ * Prepares a local Blob for SpicyAPI: prefers direct upload + content-hash cache reuse to return
+ * a compact `spicy://f/...` URI, falling back to a resized inline data URI only when direct upload
+ * is not provided or unavailable.
+ *
+ * @param {Blob} blob
+ * @param {{
+ *   api?: {baseUrl: string, uploadBytes?: Function}|null,
+ *   uploadCache?: {makeKey: Function, getOrUpload: Function}|null,
+ *   usedCacheKeys?: Set<string>|null,
+ *   signal?: AbortSignal,
+ *   now?: () => number,
+ * }} [options]
+ * @returns {Promise<string>}
+ */
+export async function resolveBlobForApi(blob, { api = null, uploadCache = null, usedCacheKeys = null, signal, now = () => Date.now() } = {}) {
+    const uploadReady = await prepareBlobForUpload(blob);
+    const canUpload = Boolean(api && typeof api.uploadBytes === 'function' && uploadReady);
+
+    if (canUpload) {
+        const host = hostOf(api.baseUrl);
+        const cooledUntil = uploadCooldownUntil.get(host) || 0;
+        if (cooledUntil <= now()) {
+            try {
+                const mime = normalizeImageMime(uploadReady.type) || 'image/jpeg';
+                if (uploadCache) {
+                    const bytes = new Uint8Array(await uploadReady.arrayBuffer());
+                    const hash = await contentHashHex(bytes);
+                    const cacheKey = uploadCache.makeKey(api.baseUrl, mime, hash);
+                    const { uri } = await uploadCache.getOrUpload(cacheKey, () => api.uploadBytes(uploadReady, mime, { signal }));
+                    usedCacheKeys?.add(cacheKey);
+                    return uri;
+                }
+                const committed = await api.uploadBytes(uploadReady, mime, { signal });
+                return committed.uri;
+            } catch (error) {
+                if (!shouldFallbackFromUploadError(error)) throw error;
+                uploadCooldownUntil.set(host, now() + UPLOAD_FALLBACK_COOLDOWN_MS);
+                console.warn('[SpicyAPI] Direct upload unavailable; falling back to inline image data URI:', error?.message || error);
+            }
+        }
+    }
+
+    return blobForInlineDataUri(blob);
+}
+
+/**
+ * A picture from SillyTavern (an avatar or a chat image) as a `spicy://f/...` reference when
+ * direct upload is available, or as a resized inline data URI fallback.
  *
  * A picture hosted elsewhere on the web is returned as its https URL instead, which SpicyAPI
  * fetches itself.
+ *
  * @param {string} url
+ * @param {{
+ *   api?: {baseUrl: string, uploadBytes?: Function}|null,
+ *   uploadCache?: {makeKey: Function, getOrUpload: Function}|null,
+ *   usedCacheKeys?: Set<string>|null,
+ *   signal?: AbortSignal,
+ *   fetch?: typeof fetch,
+ * }} [options]
  * @returns {Promise<string>}
  */
-export async function pictureForApi(url) {
+export async function pictureForApi(url, options = {}) {
     if (!url) throw new Error('No picture was given.');
+    const fetchImpl = options.fetch || globalThis.fetch.bind(globalThis);
     if (url.startsWith('data:image/')) {
-        return shrinkDataUri(url);
+        const response = await fetchImpl(url);
+        return resolveBlobForApi(await response.blob(), options);
     }
     if (!isSameOrigin(url)) {
         if (/^https:\/\//i.test(url)) return url;
         throw new Error('Only pictures stored in SillyTavern or public https links can be used.');
     }
-    const response = await fetch(url, { cache: 'force-cache' });
+    const response = await fetchImpl(url, { cache: 'force-cache' });
     if (!response.ok) {
         throw new Error(`Could not read the picture from SillyTavern (HTTP ${response.status}).`);
     }
     const blob = await response.blob();
-    return blobForApi(blob);
+    return resolveBlobForApi(blob, options);
 }
 
-async function shrinkDataUri(dataUri) {
-    const response = await fetch(dataUri);
-    return blobForApi(await response.blob());
+/**
+ * Ensures a Blob is a supported image type and within the direct upload size limit (10 MiB).
+ * Re-encodes oversized or unsupported formats via canvas when running in a browser.
+ * @param {Blob} blob
+ * @returns {Promise<Blob|null>}
+ */
+async function prepareBlobForUpload(blob) {
+    const type = normalizeImageMime(blob.type);
+    const supported = UPLOAD_IMAGE_TYPES.has(type);
+    if (supported && blob.size > 0 && blob.size <= UPLOAD_MAX_BYTES) {
+        if (typeof createImageBitmap !== 'function') return blob;
+        const bitmap = await createImageBitmap(blob);
+        try {
+            const { width, height } = bitmap;
+            if (Math.max(width, height) <= 8192 && width * height <= 8_388_608) {
+                return blob;
+            }
+            return await encodeBitmapWithinLimits(bitmap, {
+                maxBytes: UPLOAD_MAX_BYTES,
+                maxSide: INLINE_MAX_SIDE,
+                maxPixels: INLINE_MAX_PIXELS,
+            });
+        } finally {
+            bitmap.close?.();
+        }
+    }
+    if (typeof createImageBitmap !== 'function') {
+        return null;
+    }
+    const bitmap = await createImageBitmap(blob);
+    try {
+        return await encodeBitmapWithinLimits(bitmap, {
+            maxBytes: UPLOAD_MAX_BYTES,
+            maxSide: INLINE_MAX_SIDE,
+            maxPixels: INLINE_MAX_PIXELS,
+        });
+    } finally {
+        bitmap.close?.();
+    }
 }
 
 /** @param {Blob} blob */
-async function blobForApi(blob) {
-    const type = String(blob.type || '').toLowerCase();
+async function blobForInlineDataUri(blob) {
+    const type = normalizeImageMime(blob.type);
     const passThrough = ['image/png', 'image/jpeg', 'image/webp'].includes(type);
+    if (typeof createImageBitmap !== 'function') {
+        if (passThrough && blob.size <= INLINE_MAX_BYTES) {
+            return blobToDataUri(blob);
+        }
+        throw new Error('The picture could not be resized outside a browser context.');
+    }
     const bitmap = await createImageBitmap(blob);
     try {
         const { width, height } = bitmap;
@@ -120,28 +290,38 @@ async function blobForApi(blob) {
         if (passThrough && fits && blob.size <= INLINE_MAX_BYTES) {
             return blobToDataUri(blob);
         }
-        let scale = Math.min(1, INLINE_MAX_SIDE / Math.max(width, height), Math.sqrt(INLINE_MAX_PIXELS / (width * height)));
-        for (let attempt = 0; attempt < 6; attempt++) {
-            const canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(width * scale));
-            canvas.height = Math.max(1, Math.round(height * scale));
-            const context = canvas.getContext('2d');
-            // JPEG has no transparency: paint transparent areas white rather than black.
-            context.fillStyle = '#ffffff';
-            context.fillRect(0, 0, canvas.width, canvas.height);
-            context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-            for (const quality of [0.92, 0.85, 0.75]) {
-                const encoded = await canvasToBlob(canvas, 'image/jpeg', quality);
-                if (encoded.size <= INLINE_MAX_BYTES) {
-                    return blobToDataUri(encoded);
-                }
-            }
-            scale *= 0.75;
-        }
-        throw new Error('The picture could not be made small enough to send.');
+        const encoded = await encodeBitmapWithinLimits(bitmap, {
+            maxBytes: INLINE_MAX_BYTES,
+            maxSide: INLINE_MAX_SIDE,
+            maxPixels: INLINE_MAX_PIXELS,
+        });
+        return blobToDataUri(encoded);
     } finally {
         bitmap.close?.();
     }
+}
+
+async function encodeBitmapWithinLimits(bitmap, { maxBytes, maxSide, maxPixels }) {
+    const { width, height } = bitmap;
+    let scale = Math.min(1, maxSide / Math.max(width, height), Math.sqrt(maxPixels / (width * height)));
+    for (let attempt = 0; attempt < 6; attempt++) {
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        const context = canvas.getContext('2d');
+        // JPEG has no transparency: paint transparent areas white rather than black.
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        for (const quality of [0.92, 0.85, 0.75]) {
+            const encoded = await canvasToBlob(canvas, 'image/jpeg', quality);
+            if (encoded.size <= maxBytes) {
+                return encoded;
+            }
+        }
+        scale *= 0.75;
+    }
+    throw new Error('The picture could not be made small enough to send.');
 }
 
 /**

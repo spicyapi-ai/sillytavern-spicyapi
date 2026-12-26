@@ -44,7 +44,15 @@ import {
     requiresImage,
     validOptionValue,
 } from './src/catalog.js';
-import { mediaTypeForMime, pictureForApi, saveToSillyTavern, withMime } from './src/media.js';
+import {
+    isStaleUploadError,
+    mediaTypeForMime,
+    pictureForApi,
+    resetUploadFallbackState,
+    saveToSillyTavern,
+    withMime,
+} from './src/media.js';
+import { createCatalogCache, createUploadCache } from './src/cache.js';
 import {
     DEFAULT_EVERY,
     DEFAULT_TAG,
@@ -128,6 +136,19 @@ function browserStorage() {
         return null;
     }
 }
+
+function browserSessionStorage() {
+    try {
+        return globalThis.sessionStorage ?? null;
+    } catch {
+        return null;
+    }
+}
+
+// Persistent TTL + single-flight cache for the model catalogue, avoiding 3 full catalog fetches on every reload.
+const catalogCache = createCatalogCache({ storage: browserStorage() });
+// Content-hash cache for direct-uploaded avatars and reference pictures (`spicy://f/...`).
+const uploadCache = createUploadCache({ storage: browserSessionStorage() });
 
 // What automatic pictures cost today, kept in this browser.
 const autoSpend = createDailySpendStore(browserStorage(), AUTO_SPEND_STORAGE_KEY);
@@ -286,31 +307,45 @@ function describeQuote(quote) {
 
 // -- Catalogue ---------------------------------------------------------------
 
-/** Loads the image, video and chat models once per page (or again with force). */
+/** Loads the image, video and chat models using a persistent TTL cache with in-flight deduplication. */
 async function loadCatalog({ force = false } = {}) {
-    if (catalog.loaded && !force) return catalog.items;
-    if (catalog.loading && !force) return catalog.loading;
     const api = client();
-    catalog.loading = (async () => {
-        try {
+    const baseUrl = api.baseUrl;
+    if (!force) {
+        const fresh = catalogCache.getFresh(baseUrl);
+        if (fresh) {
+            catalog.items = fresh;
+            catalog.loaded = true;
+            catalog.error = '';
+            updateChatProvider();
+            return fresh;
+        }
+    }
+    catalog.loading = catalogCache.load({
+        baseUrl,
+        force,
+        fetcher: async () => {
             const [images, videos, texts] = await Promise.all([
                 api.listModels({ modality: 'image', includeSchema: true }),
                 api.listModels({ modality: 'video', includeSchema: true }),
                 api.listModels({ modality: 'text' }),
             ]);
-            catalog.items = [...images, ...videos, ...texts];
-            catalog.loaded = true;
-            catalog.error = '';
-            updateChatProvider();
-            return catalog.items;
-        } catch (error) {
-            catalog.error = describeError(error);
-            throw error;
-        } finally {
-            catalog.loading = null;
-        }
-    })();
-    return catalog.loading;
+            return [...images, ...videos, ...texts];
+        },
+    });
+    try {
+        const items = await catalog.loading;
+        catalog.items = items;
+        catalog.loaded = true;
+        catalog.error = '';
+        updateChatProvider();
+        return items;
+    } catch (error) {
+        catalog.error = describeError(error);
+        throw error;
+    } finally {
+        catalog.loading = null;
+    }
 }
 
 function findModel(id) {
@@ -638,17 +673,42 @@ async function generate(job) {
 
     let image;
     let reference;
-    if (kind === 'i2v') {
-        if (!job.imageUrl) throw new Error('There is no picture to animate.');
-        image = await pictureForApi(job.imageUrl);
-    } else if (kind === 'image') {
-        const needsPicture = requiresImage(model);
-        const wantsAvatar = job.useAvatar ?? s.useAvatar;
-        if (needsPicture || (wantsAvatar && acceptsReference(model))) {
-            const avatar = currentAvatarUrl();
-            if (avatar) reference = await pictureForApi(avatar);
+    let sourceImageUrl = null;
+    let sourceReferenceUrl = null;
+    const usedUploadKeys = new Set();
+
+    const prepareMedia = async () => {
+        usedUploadKeys.clear();
+        const mediaOpts = { api, uploadCache, usedCacheKeys: usedUploadKeys };
+        if (kind === 'i2v') {
+            if (!job.imageUrl) throw new Error('There is no picture to animate.');
+            sourceImageUrl = job.imageUrl;
+            image = await pictureForApi(sourceImageUrl, mediaOpts);
+        } else if (kind === 'image') {
+            const needsPicture = requiresImage(model);
+            const wantsAvatar = job.useAvatar ?? s.useAvatar;
+            if (needsPicture || (wantsAvatar && acceptsReference(model))) {
+                const avatar = currentAvatarUrl();
+                if (avatar) {
+                    sourceReferenceUrl = avatar;
+                    reference = await pictureForApi(sourceReferenceUrl, mediaOpts);
+                }
+            }
         }
-    }
+    };
+
+    const retryWithFreshUploads = async fn => {
+        try {
+            return await fn();
+        } catch (error) {
+            if (!usedUploadKeys.size || !isStaleUploadError(error)) throw error;
+            for (const key of usedUploadKeys) uploadCache.delete(key);
+            await prepareMedia();
+            return await fn();
+        }
+    };
+
+    await prepareMedia();
 
     // 1. The prompt: typed, written by the chat model, or composed in the popup.
     let prompt = String(job.prompt || '').trim();
@@ -658,7 +718,7 @@ async function generate(job) {
         // Price it with a stand-in prompt first so the editor can show what the run will cost.
         let preview = null;
         try {
-            preview = await api.quote(model.model, buildInput(model, { prompt: PRICE_CHECK_PROMPT, image, reference, options }));
+            preview = await retryWithFreshUploads(() => api.quote(model.model, buildInput(model, { prompt: PRICE_CHECK_PROMPT, image, reference, options })));
             enforceLimit(preview);
         } catch (error) {
             if (!(error instanceof SpicyApiError)) throw error;
@@ -682,7 +742,10 @@ async function generate(job) {
 
     // 2. The exact quote, the limit and, when needed, a confirmation.
     let input = buildInput(model, { prompt, image, reference, options });
-    let quote = await api.quote(model.model, input);
+    let quote = await retryWithFreshUploads(() => {
+        input = buildInput(model, { prompt, image, reference, options });
+        return api.quote(model.model, input);
+    });
     enforceLimit(quote);
     const alreadyShown = shownWorst !== null && worstCase(quote) <= shownWorst;
     if (job.auto) {
@@ -1151,6 +1214,9 @@ function renderKeyButton() {
 function onSecretChanged(secretKey) {
     if (!secretKey || secretKey !== currentKeyName()) return;
     catalog.loaded = false;
+    catalogCache.invalidate(settings().baseUrl);
+    uploadCache.clear();
+    resetUploadFallbackState();
     if (hasApiKey()) {
         $('#spicyapi_migration_notice').hide();
         refreshCatalogUi({ force: true });
@@ -1195,6 +1261,8 @@ async function renderSettings() {
         save();
         catalog.loaded = false;
         catalog.items = [];
+        catalogCache.invalidate(next);
+        resetUploadFallbackState();
         renderKeyButton();
         updateChatProvider();
         refreshCatalogUi({ force: true });

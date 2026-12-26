@@ -21,8 +21,14 @@ export const TRANSPORTS = Object.freeze({
 });
 
 const REQUEST_TIMEOUT_MS = 60_000;
+const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 const DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
 const MAX_RETRIES = 3;
+// Long Retry-After values are handed back to outer polling loops instead of blocking a single call.
+const MAX_INLINE_RETRY_AFTER_S = 30;
+const POLL_MAX_INTERVAL_MS = 10_000;
+const POLL_ERROR_MAX_INTERVAL_MS = 30_000;
+const POLL_HIDDEN_MIN_INTERVAL_MS = 15_000;
 const RETRYABLE_HTTP = new Set([408, 429, 500, 502, 503, 504]);
 const RETRYABLE_CODES = new Set([429, 500, 50301]);
 // 50302 rides on a 503, but resending under the same Idempotency-Key only replays the recorded
@@ -45,9 +51,9 @@ const RECOVERY_BY_CODE = {
 export class SpicyApiError extends Error {
     /**
      * @param {string} message
-     * @param {{status?: number, code?: number|null, requestId?: string, kind?: string}} [details]
+     * @param {{status?: number, code?: number|null, requestId?: string, kind?: string, retryAfterSeconds?: number|null}} [details]
      */
-    constructor(message, { status = 0, code = null, requestId = '', kind = 'api' } = {}) {
+    constructor(message, { status = 0, code = null, requestId = '', kind = 'api', retryAfterSeconds = null } = {}) {
         super(message);
         this.name = 'SpicyApiError';
         this.status = status;
@@ -55,6 +61,9 @@ export class SpicyApiError extends Error {
         this.requestId = requestId;
         /** api | config | unsupported | network | proxy-disabled | proxy-auth | timeout | aborted */
         this.kind = kind;
+        this.retryAfterSeconds = typeof retryAfterSeconds === 'number' && Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0
+            ? retryAfterSeconds
+            : null;
     }
 
     get recovery() {
@@ -138,15 +147,38 @@ export function usdToNumber(value) {
     return Number.isFinite(number) ? number : null;
 }
 
-function retryDelayMs(attempt, retryAfterSeconds, random = Math.random) {
-    const exponential = Math.min(500 * (2 ** attempt), 8000) * (0.8 + random() * 0.4);
-    return Math.max(exponential, (retryAfterSeconds || 0) * 1000);
+/** Adds +0%..+25% positive random jitter so clients never retry earlier than requested or in lockstep. */
+function withPositiveJitter(ms, random = Math.random, spread = 0.25) {
+    if (ms <= 0) return 0;
+    const r = Math.min(1, Math.max(0, Number(random()) || 0));
+    return Math.round(ms * (1 + r * spread));
 }
 
-function parseRetryAfter(value) {
-    if (!value) return null;
-    const seconds = Number.parseFloat(value);
-    return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+function retryDelayMs(attempt, retryAfterSeconds, random = Math.random) {
+    const exponential = withPositiveJitter(Math.min(500 * (2 ** attempt), 8000), random, 0.25);
+    const retryAfterMs = retryAfterSeconds > 0
+        ? withPositiveJitter(retryAfterSeconds * 1000, random, 0.2)
+        : 0;
+    return Math.max(exponential, retryAfterMs);
+}
+
+/**
+ * Parses an RFC 9110 Retry-After header value (delta-seconds or HTTP-date) into non-negative seconds.
+ * @param {string|null|undefined} value
+ * @param {number} [nowMs]
+ * @returns {number|null}
+ */
+export function parseRetryAfter(value, nowMs = Date.now()) {
+    if (value === null || value === undefined) return null;
+    const text = String(value).trim();
+    if (!text) return null;
+    if (/^\d+(\.\d+)?$/.test(text)) {
+        const seconds = Number.parseFloat(text);
+        return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+    }
+    const timestamp = Date.parse(text);
+    if (!Number.isFinite(timestamp)) return null;
+    return Math.max(0, (timestamp - nowMs) / 1000);
 }
 
 /** A signal that aborts on the caller's signal or after `ms`, whichever comes first. */
@@ -392,25 +424,26 @@ export class SpicyClient {
 
             const status = response.status;
             const retryAfter = parseRetryAfter(response.headers?.get?.('Retry-After'));
+            const retryAfterInlineOk = retryAfter === null || retryAfter <= MAX_INLINE_RETRY_AFTER_S;
             let envelope;
             try {
                 envelope = JSON.parse(raw);
             } catch {
-                if (retry && attempt < MAX_RETRIES && RETRYABLE_HTTP.has(status)) {
+                if (retry && attempt < MAX_RETRIES && RETRYABLE_HTTP.has(status) && retryAfterInlineOk) {
                     await sleep(retryDelayMs(attempt, retryAfter), signal);
                     continue;
                 }
                 const snippet = String(raw || '').replace(/\s+/g, ' ').slice(0, 160);
                 throw new SpicyApiError(
                     `SpicyAPI answered HTTP ${status} with a body that is not JSON${snippet ? `: ${snippet}` : ''}`,
-                    { status },
+                    { status, retryAfterSeconds: retryAfter },
                 );
             }
             envelope = envelope && typeof envelope === 'object' ? envelope : {};
             const code = typeof envelope.code === 'number' ? envelope.code : null;
             const failed = status < 200 || status >= 300 || code !== 200;
             const resendHelps = !NON_RETRYABLE_CODES.has(code) && (RETRYABLE_HTTP.has(status) || RETRYABLE_CODES.has(code));
-            if (failed && retry && resendHelps && attempt < MAX_RETRIES) {
+            if (failed && retry && resendHelps && retryAfterInlineOk && attempt < MAX_RETRIES) {
                 await sleep(retryDelayMs(attempt, retryAfter), signal);
                 continue;
             }
@@ -418,7 +451,12 @@ export class SpicyClient {
                 const message = typeof envelope.msg === 'string' && envelope.msg
                     ? envelope.msg
                     : (envelope.error?.message || `Request failed with HTTP ${status}.`);
-                throw new SpicyApiError(message, { status, code, requestId: String(envelope.request_id || '') });
+                throw new SpicyApiError(message, {
+                    status,
+                    code,
+                    requestId: String(envelope.request_id || ''),
+                    retryAfterSeconds: retryAfter,
+                });
             }
             if (!('data' in envelope)) {
                 throw new SpicyApiError('A successful response carried no data.', { status });
@@ -481,16 +519,83 @@ export class SpicyClient {
 
     /**
      * Polls until the task is terminal and every output file has a URL.
+     *
+     * Uses exponential backoff with positive jitter on both normal polling and transient errors
+     * (429/5xx/network), honours Retry-After headers, slows down while the browser tab is hidden,
+     * and avoids an immediate zero-delay poll right after a `?wait=N` createTask response.
+     *
      * @param {string} taskId
-     * @param {{timeoutMs?: number, intervalMs?: number, onUpdate?: (task: any, elapsedMs: number) => void, signal?: AbortSignal, initial?: any}} [options]
+     * @param {{
+     *   timeoutMs?: number,
+     *   intervalMs?: number,
+     *   onUpdate?: (task: any, elapsedMs: number) => void,
+     *   signal?: AbortSignal,
+     *   initial?: any,
+     *   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>,
+     *   random?: () => number,
+     *   isHidden?: () => boolean,
+     *   now?: () => number,
+     * }} [options]
      */
-    async waitForTask(taskId, { timeoutMs = 65 * 60_000, intervalMs = 2000, onUpdate, signal, initial } = {}) {
-        const started = Date.now();
-        let interval = intervalMs;
-        let task = initial && TERMINAL_STATES.has(initial.state) ? initial : null;
+    async waitForTask(
+        taskId,
+        {
+            timeoutMs = 65 * 60_000,
+            intervalMs = 2000,
+            onUpdate,
+            signal,
+            initial,
+            sleep: sleepImpl = sleep,
+            random = Math.random,
+            isHidden = () => Boolean(globalThis.document?.hidden),
+            now = () => Date.now(),
+        } = {},
+    ) {
+        const started = now();
+        const initialInterval = Math.max(1, Number(intervalMs) || 2000);
+        const normalCap = Math.max(initialInterval, POLL_MAX_INTERVAL_MS);
+        const errorCap = Math.max(initialInterval, POLL_ERROR_MAX_INTERVAL_MS);
+
+        if (initial && TERMINAL_STATES.has(initial.state)) {
+            onUpdate?.(initial, now() - started);
+            if (!hasPendingAssets(initial)) {
+                return initial;
+            }
+        }
+
+        let interval = initialInterval;
+        let errorStreak = 0;
+        // When createTask(?wait=20) just returned a non-terminal task (or terminal with pending
+        // assets), wait one interval before the first recordInfo poll instead of firing at 0ms.
+        let waitBeforePollMs = initial ? withPositiveJitter(interval, random, 0.25) : 0;
+
         for (;;) {
-            if (task) {
-                onUpdate?.(task, Date.now() - started);
+            const elapsed = now() - started;
+            if (elapsed > timeoutMs) {
+                throw new SpicyApiError(
+                    `Task ${taskId} did not finish within ${Math.round(timeoutMs / 60_000)} minutes. It may still be running; insert it later with /spicy-task ${taskId}.`,
+                    { kind: 'timeout' },
+                );
+            }
+
+            if (waitBeforePollMs > 0) {
+                const effectiveWait = isHidden()
+                    ? Math.max(waitBeforePollMs, POLL_HIDDEN_MIN_INTERVAL_MS)
+                    : waitBeforePollMs;
+                const remaining = Math.max(0, timeoutMs - (now() - started));
+                await sleepImpl(Math.min(effectiveWait, remaining + 1), signal);
+                if (now() - started > timeoutMs) {
+                    throw new SpicyApiError(
+                        `Task ${taskId} did not finish within ${Math.round(timeoutMs / 60_000)} minutes. It may still be running; insert it later with /spicy-task ${taskId}.`,
+                        { kind: 'timeout' },
+                    );
+                }
+            }
+
+            try {
+                const task = await this.getTask(taskId, { signal });
+                errorStreak = 0;
+                onUpdate?.(task, now() - started);
                 const state = task.state;
                 if (TERMINAL_STATES.has(state) && !hasPendingAssets(task)) {
                     return task;
@@ -498,29 +603,105 @@ export class SpicyClient {
                 if (!TERMINAL_STATES.has(state) && !ACTIVE_STATES.has(state)) {
                     throw new SpicyApiError(`Unknown task state ${state} for task ${taskId}.`);
                 }
-            }
-            if (Date.now() - started > timeoutMs) {
-                throw new SpicyApiError(
-                    `Task ${taskId} did not finish within ${Math.round(timeoutMs / 60_000)} minutes. It may still be running; insert it later with /spicy-task ${taskId}.`,
-                    { kind: 'timeout' },
-                );
-            }
-            await sleep(task ? interval : 0, signal);
-            if (task) interval = Math.min(interval * 1.5, Math.max(intervalMs, 10_000));
-            try {
-                task = await this.getTask(taskId, { signal });
+                waitBeforePollMs = withPositiveJitter(interval, random, 0.25);
+                interval = Math.min(interval * 1.5, normalCap);
             } catch (error) {
-                // One failed poll is not a failed task: keep polling while the budget lasts.
-                if (error instanceof SpicyApiError && (error.kind === 'aborted' || error.kind === 'config' || error.kind === 'unsupported' || (error.status && error.status < 500 && error.status !== 408 && error.status !== 429))) {
+                // Fatal errors stop immediately; transient 429/5xx/408/network errors back off exponentially.
+                if (
+                    error instanceof SpicyApiError
+                    && (
+                        error.kind === 'aborted'
+                        || error.kind === 'config'
+                        || error.kind === 'unsupported'
+                        || (error.status && error.status < 500 && error.status !== 408 && error.status !== 429)
+                    )
+                ) {
                     throw error;
                 }
-                task = null;
-                await sleep(interval, signal);
+                errorStreak += 1;
+                const errorBackoff = Math.min(initialInterval * (2 ** (errorStreak - 1)), errorCap);
+                const retryAfterMs = error instanceof SpicyApiError && error.retryAfterSeconds > 0
+                    ? withPositiveJitter(error.retryAfterSeconds * 1000, random, 0.2)
+                    : 0;
+                const jitteredBackoff = withPositiveJitter(errorBackoff, random, 0.25);
+                waitBeforePollMs = Math.max(jitteredBackoff, retryAfterMs);
+                interval = Math.min(Math.max(interval * 1.5, errorBackoff), errorCap);
             }
         }
     }
 
     // -- Files ---------------------------------------------------------------
+
+    /** Requests a presigned upload ticket for direct binary upload. */
+    createUploadUrl(contentType, bytes, { signal } = {}) {
+        return this.request('POST', '/api/v1/common/upload-url', {
+            body: { contentType, bytes },
+            signal,
+        });
+    }
+
+    /** Finalises a completed presigned upload and returns its `spicy://f/...` reference. */
+    commitUploadedFile(fileId, { signal } = {}) {
+        return this.request('POST', `/api/v1/files/${encodeURIComponent(fileId)}/commit`, {
+            retry: true,
+            signal,
+        });
+    }
+
+    /**
+     * Uploads binary bytes directly to the presigned upload URL (no API key sent to storage) and
+     * commits the file so subsequent quote/createTask calls can reference a short `spicy://f/...` URI.
+     *
+     * @param {Blob|Uint8Array|ArrayBuffer} data
+     * @param {string} contentType
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<{fileId: string, uri: string, expiresAt?: string, sha256?: string, bytes?: number, contentType?: string}>}
+     */
+    async uploadBytes(data, contentType, { signal } = {}) {
+        const byteLength = data instanceof Blob ? data.size : data?.byteLength;
+        if (!Number.isFinite(byteLength) || byteLength <= 0) {
+            throw new SpicyApiError('Cannot upload an empty file.');
+        }
+        const ticket = await this.createUploadUrl(contentType, byteLength, { signal });
+        if (!ticket?.uploadUrl || !ticket?.fileId) {
+            throw new SpicyApiError('Upload ticket response was incomplete.');
+        }
+        if (typeof ticket.maxBytes === 'number' && byteLength > ticket.maxBytes) {
+            throw new SpicyApiError('File exceeds the upload size limit.', { status: 413 });
+        }
+
+        const headers = { ...(ticket.headers || {}) };
+        const hasContentType = Object.keys(headers).some(k => k.toLowerCase() === 'content-type');
+        if (!hasContentType) headers['Content-Type'] = contentType;
+
+        const timer = timeoutSignal(UPLOAD_TIMEOUT_MS, signal);
+        let response;
+        try {
+            response = await this.fetch(ticket.uploadUrl, {
+                method: ticket.method || 'PUT',
+                headers,
+                body: data,
+                signal: timer.signal,
+            });
+        } catch (error) {
+            timer.done();
+            if (signal?.aborted) throw abortedError(signal);
+            if (timer.signal.aborted) {
+                throw new SpicyApiError('Uploading the picture timed out.', { kind: 'timeout' });
+            }
+            throw new SpicyApiError(`Direct upload failed: ${error?.message || error}`, { kind: 'network' });
+        }
+        timer.done();
+
+        if (!response.ok) {
+            throw new SpicyApiError(`Direct upload failed with HTTP ${response.status}.`, { status: response.status });
+        }
+        const committed = await this.commitUploadedFile(ticket.fileId, { signal });
+        if (!committed?.uri) {
+            throw new SpicyApiError('File commit did not return a spicy:// URI.');
+        }
+        return committed;
+    }
 
     /**
      * Downloads an output file. The signed URL is its own credential; no API key is attached.

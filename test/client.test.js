@@ -8,6 +8,7 @@ import {
     formatUsd,
     hostOf,
     normalizeBaseUrl,
+    parseRetryAfter,
     proxyUrl,
     usdToNumber,
 } from '../src/client.js';
@@ -254,5 +255,177 @@ test('direct download explains a CORS or network failure', async () => {
         assert.match(error.message, /CORS/);
         return true;
     });
+    assert.equal(fetch.calls.length, 1);
+});
+
+test('parseRetryAfter parses both delta-seconds and HTTP-date values', () => {
+    const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+    assert.equal(parseRetryAfter('12', now), 12);
+    assert.equal(parseRetryAfter('1.5', now), 1.5);
+    assert.equal(parseRetryAfter('0', now), 0);
+    assert.equal(parseRetryAfter('Sat, 26 Dec 2026 12:00:45 GMT', now), 45);
+    assert.equal(parseRetryAfter('Sat, 26 Dec 2026 11:59:00 GMT', now), 0);
+    assert.equal(parseRetryAfter('not-a-date', now), null);
+    assert.equal(parseRetryAfter('', now), null);
+});
+
+test('waitForTask backs off exponentially on 429/5xx, honours Retry-After, and never locks at initial interval', async () => {
+    const sleeps = [];
+    let clock = 1_000_000;
+    const sleep = async ms => {
+        sleeps.push(ms);
+        clock += ms;
+    };
+
+    // Fail 3 times on getTask (429 with HTTP-date Retry-After, 503, 429 with 45s Retry-After),
+    // then succeed. Notice request() stops inline retrying when Retry-After > 30s so waitForTask
+    // handles it cleanly instead of spinning.
+    const responses = [
+        // Poll 1: 429 with Retry-After > 30s (immediate handoff to waitForTask)
+        () => jsonResponse({ code: 429, msg: 'slow down' }, 429, { 'Retry-After': '45' }),
+        // Poll 2: 503 with non-JSON, exhausts inline retries only when retry is short; simulate via getTask override below
+    ];
+    const client = new SpicyClient({
+        providerRequests: fakeProviderRequests(responses),
+    });
+
+    const getTaskErrors = [
+        new SpicyApiError('rate limited', { status: 429, code: 429, retryAfterSeconds: 45 }),
+        new SpicyApiError('bad gateway', { status: 502, code: 502 }),
+        new SpicyApiError('service busy', { status: 503, code: 503 }),
+        new SpicyApiError('still busy', { status: 503, code: 503 }),
+    ];
+    let pollCount = 0;
+    client.getTask = async () => {
+        pollCount += 1;
+        if (getTaskErrors.length) throw getTaskErrors.shift();
+        return { taskId: 'job_backoff', state: 'succeeded', output: { assets: [{ url: 'https://files.example/ok.png' }] } };
+    };
+
+    const task = await client.waitForTask('job_backoff', {
+        intervalMs: 2000,
+        timeoutMs: 10 * 60_000,
+        sleep,
+        random: () => 0.5, // deterministic positive jitter (+10% on Retry-After, +12.5% on backoff)
+        isHidden: () => false,
+        now: () => clock,
+    });
+
+    assert.equal(task.state, 'succeeded');
+    assert.equal(pollCount, 5);
+    assert.equal(sleeps.length, 4);
+    // 1st error: Retry-After 45s with +10% positive jitter = 49,500ms (>= 45,000ms)
+    assert.equal(sleeps[0], 49_500);
+    // 2nd error: errorStreak=2 => 2000 * 2^1 = 4000 * 1.125 = 4500ms
+    assert.equal(sleeps[1], 4_500);
+    // 3rd error: errorStreak=3 => 2000 * 2^2 = 8000 * 1.125 = 9000ms
+    assert.equal(sleeps[2], 9_000);
+    // 4th error: errorStreak=4 => 2000 * 2^3 = 16000 * 1.125 = 18000ms (strictly increasing, never stuck at 2s)
+    assert.equal(sleeps[3], 18_000);
+});
+
+test('waitForTask waits before first poll after non-terminal ?wait=20 response and slows down when tab is hidden', async () => {
+    const sleeps = [];
+    let clock = 0;
+    let hidden = false;
+    const sleep = async ms => {
+        sleeps.push({ ms, hidden });
+        clock += ms;
+    };
+
+    const states = [
+        { taskId: 'job_wait', state: 'running' },
+        { taskId: 'job_wait', state: 'running' },
+        { taskId: 'job_wait', state: 'succeeded', output: { assets: [{ url: 'https://files.example/a.png' }] } },
+    ];
+    const client = new SpicyClient({
+        providerRequests: fakeProviderRequests(() => jsonResponse(envelope(states.shift()))),
+    });
+
+    let pollIndex = 0;
+    const origGetTask = client.getTask.bind(client);
+    client.getTask = async (...args) => {
+        const res = await origGetTask(...args);
+        pollIndex += 1;
+        // Simulate user switching away from the tab after the first poll.
+        if (pollIndex === 1) hidden = true;
+        return res;
+    };
+
+    const task = await client.waitForTask('job_wait', {
+        initial: { taskId: 'job_wait', state: 'queued' },
+        intervalMs: 2000,
+        timeoutMs: 10 * 60_000,
+        sleep,
+        random: () => 0.4, // +10% positive jitter
+        isHidden: () => hidden,
+        now: () => clock,
+    });
+
+    assert.equal(task.state, 'succeeded');
+    // Must sleep BEFORE the first poll (no sleep(0) immediate shot after ?wait=20)
+    assert.equal(sleeps.length, 3);
+    assert.equal(sleeps[0].ms, 2200);
+    assert.equal(sleeps[0].hidden, false);
+    // While hidden, poll interval floors to >= 15,000ms
+    assert.ok(sleeps[1].ms >= 15_000, `expected >= 15000ms when hidden, got ${sleeps[1].ms}`);
+    assert.equal(sleeps[1].hidden, true);
+});
+
+test('request stops inline retrying when Retry-After exceeds 30s and preserves retryAfterSeconds on SpicyApiError', async () => {
+    const future = new Date(Date.now() + 60_000).toUTCString();
+    const providerRequests = fakeProviderRequests(() => jsonResponse({ code: 429, msg: 'quota window' }, 429, { 'Retry-After': future }));
+    const client = new SpicyClient({ providerRequests });
+    await assert.rejects(client.getTask('job_rl'), error => {
+        assert.ok(error instanceof SpicyApiError);
+        assert.equal(error.status, 429);
+        assert.ok(error.retryAfterSeconds >= 50 && error.retryAfterSeconds <= 65);
+        return true;
+    });
+    assert.equal(providerRequests.calls.length, 1, 'must not block inline for a 60s Retry-After');
+});
+
+test('uploadBytes performs upload-url -> direct PUT without API key -> file commit', async () => {
+    const providerRequests = fakeProviderRequests([
+        req => {
+            assert.equal(req.url, 'https://api.spicyapi.ai/api/v1/common/upload-url');
+            assert.deepEqual(req.body, { contentType: 'image/png', bytes: 4 });
+            return jsonResponse(envelope({
+                fileId: 'fil_abc123',
+                key: 'spicy://f/fil_abc123',
+                uploadUrl: 'https://uploads.example/put/fil_abc123?sig=1',
+                method: 'PUT',
+                headers: { 'Content-Type': 'image/png', 'x-amz-meta-test': '1' },
+                expiresAt: '2026-12-27T12:00:00Z',
+                maxBytes: 10_485_760,
+            }));
+        },
+        req => {
+            assert.equal(req.url, 'https://api.spicyapi.ai/api/v1/files/fil_abc123/commit');
+            assert.equal(req.method, 'POST');
+            return jsonResponse(envelope({
+                fileId: 'fil_abc123',
+                status: 'ready',
+                bytes: 4,
+                contentType: 'image/png',
+                sha256: 'a'.repeat(64),
+                uri: 'spicy://f/fil_abc123',
+                expiresAt: '2026-12-27T12:00:00Z',
+            }));
+        },
+    ]);
+    const fetch = fakeFetch((url, init) => {
+        assert.equal(url, 'https://uploads.example/put/fil_abc123?sig=1');
+        assert.equal(init.method, 'PUT');
+        assert.equal(init.headers['Content-Type'], 'image/png');
+        assert.equal(init.headers['x-amz-meta-test'], '1');
+        assert.equal('Authorization' in init.headers, false);
+        return new Response('', { status: 200 });
+    });
+
+    const client = new SpicyClient({ providerRequests, fetch });
+    const committed = await client.uploadBytes(new Uint8Array([1, 2, 3, 4]), 'image/png');
+    assert.equal(committed.uri, 'spicy://f/fil_abc123');
+    assert.equal(providerRequests.calls.length, 2);
     assert.equal(fetch.calls.length, 1);
 });
